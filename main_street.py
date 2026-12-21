@@ -106,13 +106,15 @@ SAFETY_PATTERNS = [
     r"gas (?:smell|leak)", r"leaking gas",
     r"water[^.?!]{0,40}\boutlet\b", r"\boutlet\b[^.?!]{0,40}water",
     r"(?:clogged vent|vent[^.?!]{0,20}clogged)[^.?!]{0,60}\bhot\b", r"\bhot\b[^.?!]{0,60}(?:clogged vent|vent[^.?!]{0,20}clogged)",
-    r"rubber[^.?!]{0,40}\bhot\b",
+    r"rubber[^.?!]{0,40}\bhot\b", r"\bco detector\b", r"carbon monoxide detector",
+    r"\boverheat(?:ing|ed|s)?\b", r"\bscorch(?:ed|ing)?\b", r"burn mark",
+    r"water[^.?!]{0,40}(?:power cord|plug|cord)", r"(?:power cord|plug)[^.?!]{0,40}water",
 ]
 PRICE_PATTERNS = [
     r"\bprice\b", r"\bcost\b", r"\bcharges?\b", r"how much", r"\bquote\b",
     r"\bfees?\b", r"\brates?\b", r"\$\s*\d", r"what'?s the damage",
     r"what would (?:that|it) run", r"\bestimates?\b", r"\bballpark\b",
-    r"is (?:the )?(?:service|it|repair) free", r"\bfree of charge\b",
+    r"is (?:the )?(?:service|it|repair) free", r"\bfree of charge\b", r"\brefunds?\b",
 ]
 BOOKING_PATTERNS = [
     r"\bbook(?:ing|ed)?\b", r"\bappointment\b", r"\bschedul\w*\b",
@@ -124,6 +126,9 @@ BOOKING_PATTERNS = [
     r"\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b[^.?!]{0,24}\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|today)\b",
     r"\b(?:tomorrow|today)\s+at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)\b",
     r"\b(?:tomorrow|thursday|friday|monday|tuesday|wednesday|saturday|sunday)\s+(?:morning|afternoon|evening)\b",
+    r"how soon can you (?:get here|come|fix)", r"house calls?", r"tech(?:nician)? (?:is )?available",
+    r"how long until", r"need someone (?:today|tomorrow|now)", r"\bavailability\b",
+    r"on the calendar", r"pencil me in", r"swing by", r"someone (?:today|tomorrow)",
 ]
 
 
@@ -165,7 +170,7 @@ def _safety_hit(text: str) -> str | None:
     lowered = text.lower()
     # Negations and appliance-type mentions are not hazards by themselves:
     # "not a gas problem", "gas dryer won't heat" (no smell or leak).
-    lowered = re.sub(r"\b(?:not|no|isn'?t|never)\s+(?:a\s+)?gas\b[^.?!]*", " ", lowered)
+    lowered = re.sub(r"\b(?:not|no|isn'?t|never)\s+(?:a\s+)?gas\s+(?:problem|issue|leak|smell)\b", " ", lowered)
     lowered = re.sub(r"\bgas\s+(?:dryer|washer|oven|stove|range|furnace)\b", "appliance", lowered)
     lowered = re.sub(r"\bburnt\s+out\b", "worn out", lowered)
     for pattern in SAFETY_PATTERNS:
@@ -319,7 +324,7 @@ class MekoStore:
         self._conversation_ids: dict[str, str] = {}
         if not self.api_key:
             raise ContextStoreError(
-                "MEKO_API_KEY is missing. Live mode requires Daniel to place a Meko API key "
+                "MEKO_API_KEY is missing. Live mode requires a Meko API key placed "
                 "in the environment. Refusing silent fallback to local memory. "
                 "Use --local-dev only for offline tests (labeled NOT MEKO).")
         self.allow_default_datapack = (
@@ -569,10 +574,10 @@ class MekoStore:
         if not isinstance(payload, dict):
             raise ContextStoreError(f"Malformed knowledge upload result: {str(payload)[:500]}")
         if payload.get("already_uploaded"):
-            return {**payload, "content_hash": digest, "state": "completed"}
+            return {"already_uploaded": True, "content_hash": digest, "state": "completed", "store": self.label}
         url = payload.get("upload_url") or payload.get("presigned_url") or payload.get("url")
         if not url:
-            raise ContextStoreError(f"Knowledge upload returned no presigned URL: {str(payload)[:500]}")
+            raise ContextStoreError("Knowledge upload returned no presigned URL (payload withheld)")
         # Live shape Dec 21, 2026: S3 presigned POST. Payload carries
         # form `fields` that must be sent as multipart/form-data with the
         # file part last; a raw body POST fails 412 PreconditionFailed.
@@ -593,7 +598,7 @@ class MekoStore:
             raise ContextStoreError(f"Knowledge presigned upload HTTP {status}: {raw[:500]!r}")
         key = payload.get("key") or payload.get("document_key")
         if not key:
-            raise ContextStoreError(f"Knowledge upload returned no document key to poll: {str(payload)[:500]}")
+            raise ContextStoreError("Knowledge upload returned no document key to poll (payload withheld)")
         for _ in range(poll_attempts):
             st = self._tool_payload(self._call_tool("knowledgebase_document_status", self._args({
                 "document_key": key,
@@ -601,7 +606,7 @@ class MekoStore:
                 "knowledgebase_document_status")
             state = st.get("state") if isinstance(st, dict) else None
             if state == "completed":
-                return {**payload, "content_hash": digest, "state": state}
+                return {"already_uploaded": False, "content_hash": digest, "state": state, "store": self.label}
             if state in ("failed", "abandoned", "oversized"):
                 raise ContextStoreError(f"Knowledge indexing {state}: {st}")
             if state not in ("awaiting_upload", "indexing"):
@@ -666,7 +671,7 @@ class MekoStore:
         digest = payload.get("content_hash") or payload.get("hash") or hashlib.sha256(content).hexdigest()
         if digest != hashlib.sha256(content).hexdigest():
             raise ContextStoreError("artifact_put returned a hash that does not match the content")
-        return {**payload, "content_hash": digest}
+        return {"content_hash": digest, "store": self.label}
 
     def get_artifact(self, content_hash: str, agent_id: str) -> bytes:
         payload = self._tool_payload(self._call_tool("artifact_get", self._args({
@@ -771,35 +776,39 @@ class Shop:
                       "written_by": best["source_agent"], "read_by": "receptionist-agent",
                       "equipment": best["equipment"], "overlap": best["overlap"]}
         reply = (f"Good news, {best['source_agent']} already solved this and saved it. "
-                 f"I am reading their fix from shared context, no intake restart: {record.text}")
+                 f"I am reading their fix from shared context, no intake restart: {best['canonical_text']}")
         trace = self._trace("receptionist-agent", "cross-agent handoff: read support fix",
-                            [record.text], "receptionist may read provenance-checked memory",
+                            [best["canonical_text"]], "receptionist may read provenance-checked memory",
                             "hand off known fix", "repeat caller helped by another agent's memory")
         self.store.add_conversation("receptionist-agent", message, reply,
             {"customer_id": customer_id, "synthetic": True, **provenance},
             reasoning=f"Fix written by {best['source_agent']}, read by receptionist-agent.",
             plan=["search shared context", "verify provenance and writer", "hand off fix"])
         return {"agent": "receptionist-agent", "handoff": True, "reply": reply,
-                "evidence": [record.text], "provenance": provenance,
+                "evidence": [best["canonical_text"]], "provenance": provenance,
                 "reused_prior_fix": True, "intake_skipped": True,
                 "trace_id": trace.trace_id,
                 "authority": "receptionist read of provenance-checked memory"}
 
     def policy_decision(self, customer_id: str, request: str) -> dict[str, Any]:
-        """Knowledge base gates a real decision: refund policy lookup."""
-        hits = self.store.search_knowledge("refund owner approval policy", "support-agent")
+        """Knowledge base gates a real decision, driven by request text."""
+        if not re.search(r"\brefunds?\b", request.lower()):
+            return {"agent": "support-agent", "knowledge_gated": False,
+                    "reply": "That request does not ask for a refund, so no refund policy applies.",
+                    "evidence": [], "pending_owner_id": None,
+                    "authority": "no refund policy triggered"}
+        hits = self.store.search_knowledge(request + " refund owner approval policy", "support-agent")
         evidence = [h.text for h in hits[:3]]
         requires_owner = any("refund" in e.lower() and "owner" in e.lower() for e in evidence)
+        item = self._pending("policy", request, customer_id, request, "support-agent")
         if not requires_owner:
-            item = self._pending("policy", request, customer_id, request, "support-agent")
             trace = self._trace("support-agent", "refund policy not found in knowledge",
                                 evidence, "no policy, no promise", "escalate",
                                 "pending owner; knowledge lookup found no refund rule")
-            return {"agent": "support-agent", "knowledge_gated": True,
+            return {"agent": "support-agent", "knowledge_gated": False,
                     "reply": "I cannot find a refund rule in shop knowledge, so I will not promise one. Escalated to the owner.",
                     "evidence": evidence, "pending_owner_id": item["id"],
                     "trace_id": trace.trace_id, "authority": "owner decides absent policy"}
-        item = self._pending("policy", request, customer_id, request, "support-agent")
         trace = self._trace("support-agent", "refund request held by knowledge policy",
                             evidence, "knowledge policy: refunds require owner approval",
                             "hold refund", "blocked pending owner per knowledge base")
@@ -823,6 +832,10 @@ class Shop:
         if len(mixed) > 1:
             return self._clarification("receptionist-agent", customer_id, message, mixed)
         asks_price, asks_booking = _asks_price_or_booking(message)
+        if not asks_price and not asks_booking:
+            handoff = self.receptionist_repeat_lookup(customer_id, message)
+            if handoff.get("handoff"):
+                return handoff
         evidence = [r.text for r in self.store.search(message, "receptionist-agent")[:3]]
         pending_id = None
         if asks_price or asks_booking:
@@ -853,12 +866,18 @@ class Shop:
                 "pending_owner_id": pending_id,
                 "authority": "receptionist capture only; owner approves price/booking/policy"}
 
-    @staticmethod
-    def _trusted_fix(record: Record, issue: str) -> dict[str, Any] | None:
-        """Reuse gate: memory bucket only, provenance required, equipment match.
+    def _canonical_entry(self, issue_key: str) -> dict[str, Any] | None:
+        for entry in list(self.seed.get("playbook", [])) + list(self.seed.get("prior_fixes", [])):
+            if entry.get("issue_key") == issue_key:
+                return entry
+        return None
 
-        Raw conversation text is never trusted as a fix, so a planted
-        customer message cannot poison reuse.
+    def _trusted_fix(self, record: Record, issue: str) -> dict[str, Any] | None:
+        """Reuse gate: memory only, writer-bound provenance, symptom gate.
+
+        Stored text is never echoed. The fix rendered to the customer
+        comes from the seed playbook/prior-fix catalog by issue_key, so
+        forged stored text cannot reach a customer.
         """
         if record.source != "memory":
             return None
@@ -866,10 +885,10 @@ class Shop:
         if not match:
             return None
         issue_key = match.group(1)
+        entry = self._canonical_entry(issue_key)
+        if entry is None:
+            return None
         meta = record.metadata if isinstance(record.metadata, dict) else {}
-        # Live Meko returns provenance under meta["metadata"] as a string
-        # repr of the dict (verified Dec 21, 2026); parse it, never trust
-        # an unparseable value.
         raw = meta.get("provenance") or meta.get("metadata")
         if isinstance(raw, str):
             try:
@@ -889,20 +908,41 @@ class Shop:
             return None
         if provenance.get("issue_key") != issue_key:
             return None
-        if provenance.get("source_agent") not in ("support-agent", "owner-agent"):
-            return None
         if provenance.get("synthetic") is not True:
             return None
         issue_equipment = _equipment(issue)
-        fix_equipment = _equipment(record.text) or issue_key.split("-")[0]
+        fix_equipment = issue_key.split("-")[0]
         if issue_equipment is None or fix_equipment != issue_equipment:
             return None
-        overlap = _terms(issue) & _terms(record.text)
-        if len(overlap - {issue_equipment}) < 2:
+        # Negated symptoms are the opposite issue, not a match. Dryer
+        # "no heat" is itself the catalog symptom, handled by its entry.
+        lowered = issue.lower()
+        if issue_key != "dryer-no-heat" and re.search(
+                r"\b(?:no|not|never|without)\s+(?:\w+\s+){0,2}?(?:water|noise|hum\w*|standing)\b",
+                lowered):
             return None
+        terms = _terms(issue)
+        groups = 0
+        matched = []
+        for phrase in entry.get("symptom_terms", []):
+            phrase_terms = _terms(phrase)
+            # "no heat": stopword removal leaves {heat}; require heat term
+            # plus a negation/no-heat wording in the raw issue.
+            if phrase == "no heat":
+                if "heat" in terms and re.search(r"\b(?:no|not|never|without)\b[^.?!]{0,20}\bheat\b|\bcold\b", lowered):
+                    groups += 1; matched.append(phrase)
+                continue
+            if phrase_terms and phrase_terms <= terms:
+                groups += 1; matched.append(phrase)
+        if groups < 2:
+            return None
+        canonical_issue = entry.get("canonical_issue") or entry.get("issue") or issue_key
+        canonical_text = (f"SOLVED FIX [{issue_key}]: {canonical_issue} -> {entry['fix']} "
+                          f"Safety: {entry.get('safety', 'Follow standard safety practice.')}")
         return {"issue_key": issue_key, "equipment": issue_equipment,
                 "source_agent": provenance["source_agent"],
-                "overlap": sorted(overlap), "record": record}
+                "overlap": sorted(matched), "record": record,
+                "canonical_text": canonical_text, "canonical_fix": entry["fix"]}
 
     # --- Support: search before solving, write governed memory. ---
     def support_solve(self, customer_id: str, issue: str) -> dict[str, Any]:
@@ -917,12 +957,12 @@ class Shop:
         if trusted:
             best = trusted[0]
             record = best["record"]
-            reply = f"We have seen this before, so no need to restart intake. Known fix: {record.text}"
+            reply = f"We have seen this before, so no need to restart intake. Known fix: {best['canonical_text']}"
             provenance = {"source": "memory", "issue_key": best["issue_key"],
                           "source_agent": best["source_agent"],
                           "equipment": best["equipment"], "overlap": best["overlap"]}
             trace = self._trace("support-agent", "reuse prior fix from shared context",
-                                [record.text],
+                                [best["canonical_text"]],
                                 "support may reuse provenance-checked memory only",
                                 "apply known fix", "repeat issue solved from memory")
             self.store.add_conversation(
@@ -933,7 +973,7 @@ class Shop:
                 plan=["search shared context first", "verify provenance and equipment",
                       "reuse fix without restarting intake"])
             return {"agent": "support-agent", "reply": reply, "reused_prior_fix": True,
-                    "intake_skipped": True, "evidence": [record.text],
+                    "intake_skipped": True, "evidence": [best["canonical_text"]],
                     "provenance": provenance,
                     "authority": "support reuse of provenance-checked memory",
                     "trace_id": trace.trace_id}
@@ -1016,6 +1056,9 @@ class Shop:
                 "round_trip_verified": True, "store": self.store.label}
 
     def _match_playbook(self, issue: str) -> dict[str, Any] | None:
+        if re.search(r"\b(?:no|not|never|without)\s+(?:\w+\s+){0,2}?(?:water|noise|hum\w*|standing)\b",
+                     issue.lower()):
+            return None
         equipment = _equipment(issue)
         terms = _terms(issue)
         for play in self.seed["playbook"]:
@@ -1155,10 +1198,20 @@ def run_demo(store: ContextStore, emit: Callable[[str], None] = print) -> dict[s
     steps.append(("7 decision traces exported as artifact, round trip verified", artifact))
     for title, result in steps:
         emit(f"\n{title}")
-        emit(json.dumps(result, indent=2))
-    emit("\nDecision traces:")
+        summary = {k: result[k] for k in
+                   ("reply", "state", "content_hash", "hits", "reused_prior_fix",
+                    "intake_skipped", "handoff", "safety_escalated",
+                    "knowledge_gated", "pending_owner_id", "status", "applied",
+                    "round_trip_verified", "bytes", "authority", "outcome")
+                   if k in result}
+        if isinstance(result.get("promotion"), dict):
+            summary["promotion"] = {k: result["promotion"].get(k)
+                                    for k in ("attempted", "status", "memory_id")
+                                    if k in result["promotion"]}
+        emit(json.dumps(summary, indent=2))
+    emit("\nDecision traces (summary):")
     for trace in shop.traces:
-        emit(json.dumps(asdict(trace), indent=2))
+        emit(f"- {trace.proposed_by}: {trace.proposal} | {trace.action} | {trace.outcome}")
     repeat = next(r for title, r in steps if title.startswith("3 "))
     if not (repeat["reused_prior_fix"] and repeat["intake_skipped"]):
         raise ContextStoreError(

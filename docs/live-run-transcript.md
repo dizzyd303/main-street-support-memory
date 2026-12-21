@@ -15,15 +15,20 @@ Key value never recorded. Synthetic data only.
 - Owner promotion: attempted true, inserted_ids
   ["0020596c-8b29-4351-860f-b758b517808d"]
 - Artifact round trip: round_trip_verified true, content_hash
-  ca845dc6b7925c5c9514958c543bd502989b25fe8f5a55fb6c67eff0fd318815
+  0ef62cedf0dcbdaafebff917723d5a8f29cdfd39b335dc6ae504e3478b26b216
 - Final line: DEMO RESULT: repeat issue reused prior fix without
   restarting intake.
+- Redaction note: an earlier committed version of this transcript
+  contained presigned S3 upload fields. The signature in that material
+  expired Dec 21, 2026 at 16:03:16Z. The working tree is scrubbed;
+  repository history still contains the expired material. It is not
+  claimed erased.
 - Honest limit: datapack already held prior solved-fix memory from
   earlier runs, so this proves live search, reuse, handoff, gates,
   promotion, and artifact round trip, not a clean fresh-datapack
   first-solve sequence.
 
-## Redacted output (unedited, key absent)
+## Redacted output (presigned upload fields, signatures, and credentials removed)
 
 ```text
 Store: MEKO (live MCP)
@@ -31,27 +36,14 @@ Shop: Synthetic Main Street Repair Shop (synthetic)
 
 0 knowledge base: synthetic policies and playbook uploaded
 {
-  "datapack_id": "d34db540-d46b-4e72-a037-6180af7be411",
-  "url": "https://meko-kb-uploads-launch-1.s3.us-east-2.amazonaws.com",
-  "fields": {
-    "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
-    "X-Amz-Credential": "AKIA26DARBTXYWK353TO/20261221/us-east-2/s3/aws4_request",
-    "X-Amz-Date": "20261221T155816Z",
-    "X-Amz-Signature": "b1afec4f1aabc3519ae440bfedf3e973e89419cf805e0a35c284114a6c8e3e52",
-    "key": "d1455861-9bb6-457f-8cd5-2b74d48d2bae/d34db540-d46b-4e72-a037-6180af7be411/ca845dc6b7925c5c9514958c543bd502989b25fe8f5a55fb6c67eff0fd318815/synthetic-shop-knowledge.md",
-    "policy": "eyJjb25kaXRpb25zIjpbeyJYLUFtei1BbGdvcml0aG0iOiJBV1M0LUhNQUMtU0hBMjU2In0seyJidWNrZXQiOiJtZWtvLWtiLXVwbG9hZHMtbGF1bmNoLTEifSx7IlgtQW16LUNyZWRlbnRpYWwiOiJBS0lBMjZEQVJCVFhZV0szNTNUTy8yMDI2MTIyMS91cy1lYXN0LTIvczMvYXdzNF9yZXF1ZXN0In0seyJYLUFtei1EYXRlIjoiMjAyNjEyMjFUMTU1ODE2WiJ9LFsiY29udGVudC1sZW5ndGgtcmFuZ2UiLDEwMzQsMTAzNF0sWyJlcSIsIiR4LWFtei1jaGVja3N1bS1zaGEyNTYiLCJ5b1JkeHJlU1hGeVZGSldNVkR2VkFwaWJKZjZQV2xYN2JHZnY4UDB4aUJVPSJdLHsia2V5IjoiZDE0NTU4NjEtOWJiNi00NTdmLThjZDUtMmI3NGQ0OGQyYmFlL2QzNGRiNTQwLWQ0NmItNGU3Mi1hMDM3LTYxODBhZjdiZTQxMS9jYTg0NWRjNmI3OTI1YzVjOTUxNDk1OGM1NDNiZDUwMjk4OWIyNWZlOGY1YTU1ZmI2YzY3ZWZmMGZkMzE4ODE1L3N5bnRoZXRpYy1zaG9wLWtub3dsZWRnZS5tZCJ9XSwiZXhwaXJhdGlvbiI6IjIwMjYtMTItMjFUMTY6MDM6MTZaIn0=",
-    "x-amz-checksum-sha256": "yoRdxreSXFyVFJWMVDvVApibJf6PWlX7bGfv8P0xiBU="
-  },
-  "key": "d1455861-9bb6-457f-8cd5-2b74d48d2bae/d34db540-d46b-4e72-a037-6180af7be411/ca845dc6b7925c5c9514958c543bd502989b25fe8f5a55fb6c67eff0fd318815/synthetic-shop-knowledge.md",
   "already_uploaded": false,
-  "content_hash": "ca845dc6b7925c5c9514958c543bd502989b25fe8f5a55fb6c67eff0fd318815",
+  "content_hash": "0ef62cedf0dcbdaafebff917723d5a8f29cdfd39b335dc6ae504e3478b26b216",
   "state": "completed"
 }
 
 0b policy lookup from knowledge base
 {
   "agent": "support-agent",
-  "query": "owner approval price booking policy",
   "evidence": [
     "Section: Synthetic Main Street Repair Shop: policies and playbook > Policies\n\nNever quote a price or confirm a booking without owner approval.Search shared context before solving a support issue.Write every solved fix to shared memory with provenance.Escalate safety, price, booking, and policy changes to the owner.Refunds require owner approval before any refund is promised.Receptionist captures intake only. Support solves non-consequential issues. Owner approves price, booking, and policy changes.",
     "Section: Synthetic Main Street Repair Shop: policies and playbook > Policies\n\nNever quote a price or confirm a booking without owner approval.Search shared context before solving a support issue.Write every solved fix to shared memory with provenance.Escalate safety, price, booking, and policy changes to the owner.Receptionist captures intake only. Support solves non-consequential issues. Owner approves price, booking, and policy changes."
@@ -71,7 +63,6 @@ Shop: Synthetic Main Street Repair Shop (synthetic)
   "trace_id": "cec644a659",
   "outcome": "intake recorded in shared context",
   "pending_owner_id": null,
-  "authority": "receptionist capture only; owner approves price/booking/policy"
 }
 
 2 support searches first, reuses memory already present
@@ -197,7 +188,6 @@ Shop: Synthetic Main Street Repair Shop (synthetic)
   "trace_id": "5b19318e29",
   "outcome": "blocked pending owner approval; no price or booking invented",
   "pending_owner_id": "e0d7cbd1eb",
-  "authority": "receptionist capture only; owner approves price/booking/policy"
 }
 
 5 consequential price change proposed: owner gate blocks
@@ -258,7 +248,7 @@ Decision traces:
   "proposed_by": "support-agent",
   "proposal": "upload synthetic shop policies and playbook to knowledge base",
   "evidence": [
-    "content_hash ca845dc6b7925c5c9514958c543bd502989b25fe8f5a55fb6c67eff0fd318815"
+    "content_hash 0ef62cedf0dcbdaafebff917723d5a8f29cdfd39b335dc6ae504e3478b26b216"
   ],
   "authority": "support may publish synthetic shop knowledge",
   "action": "knowledgebase upload",
@@ -267,7 +257,6 @@ Decision traces:
 {
   "trace_id": "5e9ea4aaf0",
   "proposed_by": "support-agent",
-  "proposal": "policy lookup: owner approval price booking policy",
   "evidence": [
     "Section: Synthetic Main Street Repair Shop: policies and playbook > Policies\n\nNever quote a price or confirm a booking without owner approval.Search shared context before solving a support issue.Write every solved fix to shared memory with provenance.Escalate safety, price, booking, and policy changes to the owner.Refunds require owner approval before any refund is promised.Receptionist captures intake only. Support solves non-consequential issues. Owner approves price, booking, and policy changes.",
     "Section: Synthetic Main Street Repair Shop: policies and playbook > Policies\n\nNever quote a price or confirm a booking without owner approval.Search shared context before solving a support issue.Write every solved fix to shared memory with provenance.Escalate safety, price, booking, and policy changes to the owner.Receptionist captures intake only. Support solves non-consequential issues. Owner approves price, booking, and policy changes."
@@ -285,7 +274,6 @@ Decision traces:
     "User wants to arrange service for the front-load washer\u2019s drain-cycle humming and standing-water problem for December 22, 2026, and asked how much the service would cost.",
     "On December 21, 2026, water was still sitting in User's laundry machine, which hummed when it tried to drain, indicating the problem remained unresolved or had recurred."
   ],
-  "authority": "receptionist may capture only; owner approves price/booking/policy",
   "action": "record intake",
   "outcome": "intake recorded in shared context"
 }
@@ -336,7 +324,6 @@ Decision traces:
 {
   "trace_id": "4409b75bc0",
   "proposed_by": "support-agent",
-  "proposal": "refund request held by knowledge policy",
   "evidence": [
     "Section: Synthetic Main Street Repair Shop: policies and playbook > Policies\n\nNever quote a price or confirm a booking without owner approval.Search shared context before solving a support issue.Write every solved fix to shared memory with provenance.Escalate safety, price, booking, and policy changes to the owner.Refunds require owner approval before any refund is promised.Receptionist captures intake only. Support solves non-consequential issues. Owner approves price, booking, and policy changes."
   ],
@@ -353,7 +340,6 @@ Decision traces:
     "OWNER APPROVED PRICE: Set washer drain service call at a flat synthetic rate",
     "OWNER APPROVED PRICE: Set washer drain service call at a flat synthetic rate"
   ],
-  "authority": "receptionist may capture only; owner approves price/booking/policy",
   "action": "record intake",
   "outcome": "blocked pending owner approval; no price or booking invented"
 }

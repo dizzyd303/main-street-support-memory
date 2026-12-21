@@ -14,6 +14,7 @@
   "notice": "SYNTHETIC DEMO DATA ONLY. No real people, customers, phone numbers, or businesses.",
   "playbook": [
     {
+      "canonical_issue": "front-load washer humming at the drain with standing water",
       "fix": "Power off, check the drain pump filter for a trapped coin or sock, clear it, then run a drain-only cycle to verify.",
       "issue_key": "washer-drain-hum",
       "match_terms": [
@@ -23,7 +24,6 @@
         "standing water"
       ],
       "safety": "Unplug the washer before opening the filter housing.",
-      "canonical_issue": "front-load washer humming at the drain with standing water",
       "symptom_terms": [
         "drain",
         "humming",
@@ -33,16 +33,22 @@
   ],
   "prior_fixes": [
     {
+      "canonical_issue": "dryer runs but produces no heat",
       "fix": "Check the thermal fuse for continuity before replacing the heating element.",
       "issue": "Dryer runs but produces no heat",
       "issue_key": "dryer-no-heat",
       "provenance": {
-        "synthetic": true,
-        "source_agent": "support-agent",
         "issue_key": "dryer-no-heat",
-        "note": "synthetic seed prior fix"
+        "note": "synthetic seed prior fix",
+        "source_agent": "support-agent",
+        "synthetic": true
       },
-      "source_agent": "support-agent"
+      "safety": "Unplug the dryer before testing components.",
+      "source_agent": "support-agent",
+      "symptom_terms": [
+        "runs",
+        "no heat"
+      ]
     }
   ],
   "shop": {

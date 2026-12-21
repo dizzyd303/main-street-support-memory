@@ -36,7 +36,10 @@ equipment, can be reused. Trusted memory stores canonical playbook text
 only, never raw customer wording, so appended customer instructions are
 not replayed. Raw conversation text is never trusted as a fix. Limit:
 provenance is still application-checked; a writer with direct datapack
-write access and a whitelisted agent ID is outside this gate.
+write access and a whitelisted agent ID is outside this gate. Reused
+fixes render from the seed catalog by issue key, never from stored
+text, and reuse requires the catalog symptom terms with negated
+symptoms refused.
 
 No LLM is wired. Decisions are mechanical rules so memory, provenance,
 traces, and authority can be proven without model cost. A model layer can
@@ -63,9 +66,11 @@ memory, so that proved live search, reuse, gates, knowledge, artifact,
 and promotion, not a clean fresh-datapack first-solve sequence. The
 second outside-review fix slice (canonical memory text, cross-agent
 handoff, knowledge-gated refund policy, writer-bound provenance, wider
-safety and price/booking patterns) is proven by tests and local demo;
-Orion reruns live after it and records the redacted transcript in
-`docs/live-run-transcript.md`. See `LIVE-RUN.md` to reproduce.
+safety and price/booking patterns) was rerun live Dec 21, 2026: exit 0,
+handoff true (written_by support-agent, read_by receptionist-agent),
+knowledge-gated refund true, promotion inserted ID recorded, artifact
+round trip verified. Redacted transcript: `docs/live-run-transcript.md`.
+See `LIVE-RUN.md` to reproduce.
 
 ## Run it
 
