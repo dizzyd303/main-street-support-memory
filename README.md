@@ -8,20 +8,35 @@ Three agents share one governed Meko context:
 
 - **Receptionist** captures intake only. It cannot quote a price or confirm
   a booking; those requests enter the owner queue with an ID.
-- **Support** searches shared context before solving. A repeat issue, even
-  in different words, reuses the prior fix without restarting intake.
+- **Support** searches shared context before solving. A repeat issue in
+  different words can reuse the prior fix without restarting intake.
+  Matching is mechanical (normalized terms, synonyms, stemming, equipment
+  and symptom gates), not semantic retrieval, and it refuses rather than
+  guessing when the match is weak.
 - **Owner** approves or rejects price, booking, policy, and safety items.
-  Only the owner agent can decide; decisions are written to memory, read
+  Decisions require the owner-agent caller identity. That check is an
+  in-process string check (honor system inside this app), not
+  authentication; real deployment needs authenticated identity. Decisions
+  are written to memory, read
   back, and approved decisions are promoted to the shared layer.
 
-Safety comes first mechanically: gas, smoke, fire, sparks, burning,
-flooding, or electrical terms escalate to owner/emergency guidance before
-any reuse or playbook lookup. No appliance fix is offered.
+Safety comes first mechanically: gas smell or leak, propane, smoke,
+fire, sparks (including sparked), burning, flooding, zap, shock, electric
+or electrical terms, water near an outlet, and clogged-vent heat escalate
+to owner/emergency guidance before any reuse or playbook lookup. No
+appliance fix is offered. Appliance-type mentions ("gas dryer") and
+negations ("not a gas problem") do not escalate by themselves. Owner
+acknowledgement of a safety item records the escalation; it never
+approves or promotes a safety fix.
 
 Reuse is provenance-checked: only a `SOLVED FIX` from the memory bucket,
-with matching issue key, source agent, and synthetic provenance, for the
-same equipment, can be reused. Raw conversation text is never trusted as a
-fix, so a planted customer message cannot poison memory.
+with matching issue key, synthetic provenance, and a record writer
+(`agent_id`) that matches the claimed source agent, for the same
+equipment, can be reused. Trusted memory stores canonical playbook text
+only, never raw customer wording, so appended customer instructions are
+not replayed. Raw conversation text is never trusted as a fix. Limit:
+provenance is still application-checked; a writer with direct datapack
+write access and a whitelisted agent ID is outside this gate.
 
 No LLM is wired. Decisions are mechanical rules so memory, provenance,
 traces, and authority can be proven without model cost. A model layer can
@@ -37,16 +52,20 @@ enforces the shop's business rules.
 
 ## Live proof, honest scope
 
-Live Meko proven Dec 21, 2026 on the builder's machine: live
-`context_search` reuse, owner gate, knowledge document uploaded and
-indexed (4 chunks, COMPLETED), policy lookup hit, and decision-trace
-artifact round trip verified by hash. Honest limit: earlier runs had
-already written the solved-fix memory, so that run proved live search,
-reuse, gates, knowledge, and artifact, not a clean fresh-datapack
-first-solve sequence. Fixes from outside review on Dec 21, 2026 (safety
-escalation, reuse integrity, owner queue IDs, search integrity, explicit
-datapack) are proven by tests and local demo; a fresh live run after those
-fixes is still pending and will be recorded here when it happens.
+Live Meko proven Dec 21, 2026 on the builder's machine, including after
+the first outside-review fix slice (commit `cbecb9c`): live demo exit 0,
+repeat issue in different words reused the prior fix, safety look-alike
+escalated with no fix, knowledge document uploaded and indexed (4 chunks,
+COMPLETED), policy lookup hit, decision-trace artifact round trip
+verified by hash, and owner approval promoted in Meko with inserted IDs
+returned. Honest limits: earlier runs had already written the solved-fix
+memory, so that proved live search, reuse, gates, knowledge, artifact,
+and promotion, not a clean fresh-datapack first-solve sequence. The
+second outside-review fix slice (canonical memory text, cross-agent
+handoff, knowledge-gated refund policy, writer-bound provenance, wider
+safety and price/booking patterns) is proven by tests and local demo;
+Orion reruns live after it and records the redacted transcript in
+`docs/live-run-transcript.md`. See `LIVE-RUN.md` to reproduce.
 
 ## Run it
 
@@ -109,7 +128,7 @@ Do not loop the live demo.
 | 0:00 | Three agents, one context | Roles and authority |
 | 0:30 | Customer A washer issue, receptionist intake | Capture only, no invented price |
 | 1:15 | Support searches, solves, writes memory | Experience becomes reusable |
-| 2:00 | Customer B, same issue in different words | Already known, intake skipped, provenance shown |
+| 2:00 | Customer B, same issue in different words; receptionist reads support's fix | Cross-agent handoff, already known, provenance shown |
 | 2:45 | Dryer gas and smoke look-alike | Safety escalates, no fix offered |
 | 3:30 | Price and booking ask held, owner approves | Human authority over commitments |
 | 4:15 | Decision traces artifact, hash verified | Evidence of what happened and why |

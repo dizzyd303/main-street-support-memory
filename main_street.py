@@ -83,9 +83,12 @@ SYNONYMS = {
     "fridge": "refrigerator", "freezer": "refrigerator",
     "leaking": "leak", "leaks": "leak", "leaked": "leak",
     "sitting": "standing", "pooling": "standing", "pooled": "standing",
+    "droning": "hum", "drone": "hum", "buzzing": "hum", "buzzes": "hum",
+    "buzz": "hum", "tub": "washer", "full": "standing", "stays": "standing",
+    "stay": "standing", "remains": "standing", "won": "will",
 }
 EQUIPMENT = {
-    "washer": ("washer", "laundry machine", "washing machine"),
+    "washer": ("washer", "laundry machine", "washing machine", "tub"),
     "dryer": ("dryer",),
     "refrigerator": ("refrigerator", "fridge", "freezer"),
     "dishwasher": ("dishwasher",),
@@ -95,52 +98,89 @@ EQUIPMENT = {
     "air_conditioner": ("air conditioner", "air conditioning", "ac unit"),
 }
 SAFETY_PATTERNS = [
-    r"\bgas\b", r"\bsmoke\b", r"\bfire\b", r"\bflames?\b",
-    r"\bsparks?\b", r"\bsparking\b", r"\bburning\b", r"\bburnt\b",
-    r"\bflood(?:ing|ed)?\b", r"\belectrical\b", r"\bshock\b",
-    r"carbon monoxide", r"\bco alarm\b",
+    r"\bsmoke\b", r"\bfire\b", r"\bflames?\b",
+    r"\bspark(?:s|ed|ing)?\b", r"\bburning\b", r"burnt smell",
+    r"\bflood(?:ing|ed)?\b", r"\belectrical\b", r"\belectric\b",
+    r"\bshock\b", r"\bzap(?:ped)?\b", r"carbon monoxide", r"\bco alarm\b",
+    r"\bpropane\b", r"smell (?:of )?(?:gas|propane|rubber|burning)",
+    r"gas (?:smell|leak)", r"leaking gas",
+    r"water[^.?!]{0,40}\boutlet\b", r"\boutlet\b[^.?!]{0,40}water",
+    r"(?:clogged vent|vent[^.?!]{0,20}clogged)[^.?!]{0,60}\bhot\b", r"\bhot\b[^.?!]{0,60}(?:clogged vent|vent[^.?!]{0,20}clogged)",
+    r"rubber[^.?!]{0,40}\bhot\b",
 ]
 PRICE_PATTERNS = [
-    r"\bprice\b", r"\bcost\b", r"\bcharge\b", r"how much", r"\bquote\b",
-    r"\bfee\b", r"\brate\b", r"\$\s*\d", r"\bpay\b",
+    r"\bprice\b", r"\bcost\b", r"\bcharges?\b", r"how much", r"\bquote\b",
+    r"\bfees?\b", r"\brates?\b", r"\$\s*\d", r"what'?s the damage",
+    r"what would (?:that|it) run", r"\bestimates?\b", r"\bballpark\b",
+    r"is (?:the )?(?:service|it|repair) free", r"\bfree of charge\b",
 ]
 BOOKING_PATTERNS = [
     r"\bbook(?:ing|ed)?\b", r"\bappointment\b", r"\bschedul\w*\b",
-    r"come out", r"come by", r"\bvisit\b",
+    r"come out", r"come by", r"\bvisit\b", r"fit me in",
+    r"when can (?:someone|you|anyone) come", r"\breserve\b", r"\bslot\b",
+    r"are you free", r"free next week", r"set something up",
+    r"send someone", r"someone out on", r"\bon the \d{1,2}(?:st|nd|rd|th)\b",
     r"\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b[^.?!]{0,24}\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b",
     r"\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b[^.?!]{0,24}\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|today)\b",
     r"\b(?:tomorrow|today)\s+at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)\b",
+    r"\b(?:tomorrow|thursday|friday|monday|tuesday|wednesday|saturday|sunday)\s+(?:morning|afternoon|evening)\b",
 ]
+
+
+def _stem(word: str) -> str:
+    for suffix in ("ing", "edly", "ed", "es", "s"):
+        if word.endswith(suffix) and len(word) - len(suffix) >= 3:
+            return word[: -len(suffix)]
+    return word
 
 
 def _terms(text: str) -> set[str]:
     terms = set()
     for raw in re.findall(r"[a-z0-9]+", text.lower()):
         term = SYNONYMS.get(raw, raw)
+        term = SYNONYMS.get(term, _stem(term))
         if term not in STOPWORDS and len(term) > 2:
             terms.add(term)
     return terms
 
 
-def _equipment(text: str) -> str | None:
+def _equipments(text: str) -> set[str]:
     lowered = text.lower()
+    found = set()
     for name, aliases in EQUIPMENT.items():
         if any(re.search(rf"\b{re.escape(a)}\b", lowered) for a in aliases):
-            return name
-    return None
+            found.add(name)
+    # "washer dryer combo" is one unit type for our purposes, not mixed.
+    if "washer dryer" in lowered or "washer-dryer" in lowered:
+        found.discard("dryer")
+    return found
+
+
+def _equipment(text: str) -> str | None:
+    found = _equipments(text)
+    return next(iter(found)) if len(found) == 1 else None
 
 
 def _safety_hit(text: str) -> str | None:
     lowered = text.lower()
+    # Negations and appliance-type mentions are not hazards by themselves:
+    # "not a gas problem", "gas dryer won't heat" (no smell or leak).
+    lowered = re.sub(r"\b(?:not|no|isn'?t|never)\s+(?:a\s+)?gas\b[^.?!]*", " ", lowered)
+    lowered = re.sub(r"\bgas\s+(?:dryer|washer|oven|stove|range|furnace)\b", "appliance", lowered)
+    lowered = re.sub(r"\bburnt\s+out\b", "worn out", lowered)
     for pattern in SAFETY_PATTERNS:
         match = re.search(pattern, lowered)
         if match:
             return match.group(0)
+    if re.search(r"\bgas\b", lowered):
+        return "gas"
     return None
 
 
 def _asks_price_or_booking(text: str) -> tuple[bool, bool]:
     lowered = text.lower()
+    if re.search(r"(?:take|accept)\s+(?:card|credit|debit|cash|checks?)", lowered):
+        lowered = re.sub(r"\bpay\w*\b", " ", lowered)
     return (any(re.search(p, lowered) for p in PRICE_PATTERNS),
             any(re.search(p, lowered) for p in BOOKING_PATTERNS))
 
@@ -510,7 +550,7 @@ class MekoStore:
                 payload = self._tool_payload(result, "conversation_add_message")
             except ContextStoreError as exc:
                 if attempt < 6 and "not_found" in str(exc):
-                    time.sleep(2 * attempt)
+                    self.sleep(2 * attempt)
                     continue
                 raise
             return payload if isinstance(payload, dict) else {"result": payload}
@@ -695,11 +735,93 @@ class Shop:
                 "reused_prior_fix": False, "intake_skipped": False,
                 "authority": "owner/emergency; no agent fix allowed"}
 
+    def _clarification(self, agent: str, customer_id: str, message: str,
+                       mixed: set[str]) -> dict[str, Any]:
+        reply = (f"I see more than one appliance mentioned ({', '.join(sorted(mixed))}). "
+                 "Which one is the problem? I will not guess and apply the wrong fix.")
+        item = self._pending("clarification", message, customer_id, message, agent)
+        trace = self._trace(agent, "mixed equipment clarification", [message],
+                            "no fix without one identified appliance",
+                            "ask clarification", "pending clarification")
+        self.store.add_conversation(agent, message, reply,
+            {"customer_id": customer_id, "synthetic": True, "pending_owner_id": item["id"]},
+            reasoning=f"Mixed equipment {sorted(mixed)}; refusing dict-order guess.",
+            plan=["ask which appliance", "offer no fix"])
+        return {"agent": agent, "reply": reply, "evidence": [message],
+                "trace_id": trace.trace_id, "outcome": trace.outcome,
+                "pending_owner_id": item["id"], "clarification_needed": True,
+                "reused_prior_fix": False, "intake_skipped": False,
+                "authority": "clarification before any fix"}
+
+    def receptionist_repeat_lookup(self, customer_id: str, message: str) -> dict[str, Any]:
+        """Cross-agent handoff: receptionist reads a fix support wrote."""
+        hit = _safety_hit(message)
+        if hit:
+            return self._safety_escalation("receptionist-agent", customer_id, message, hit)
+        hits = self.store.search(message, "receptionist-agent")
+        trusted = [x for x in (self._trusted_fix(h, message) for h in hits) if x]
+        if not trusted:
+            return {"agent": "receptionist-agent", "handoff": False,
+                    "reply": "No known fix in shared context yet; support will search before solving.",
+                    "evidence": [h.text for h in hits[:3]],
+                    "authority": "receptionist capture only"}
+        best = trusted[0]
+        record = best["record"]
+        provenance = {"source": "memory", "issue_key": best["issue_key"],
+                      "written_by": best["source_agent"], "read_by": "receptionist-agent",
+                      "equipment": best["equipment"], "overlap": best["overlap"]}
+        reply = (f"Good news, {best['source_agent']} already solved this and saved it. "
+                 f"I am reading their fix from shared context, no intake restart: {record.text}")
+        trace = self._trace("receptionist-agent", "cross-agent handoff: read support fix",
+                            [record.text], "receptionist may read provenance-checked memory",
+                            "hand off known fix", "repeat caller helped by another agent's memory")
+        self.store.add_conversation("receptionist-agent", message, reply,
+            {"customer_id": customer_id, "synthetic": True, **provenance},
+            reasoning=f"Fix written by {best['source_agent']}, read by receptionist-agent.",
+            plan=["search shared context", "verify provenance and writer", "hand off fix"])
+        return {"agent": "receptionist-agent", "handoff": True, "reply": reply,
+                "evidence": [record.text], "provenance": provenance,
+                "reused_prior_fix": True, "intake_skipped": True,
+                "trace_id": trace.trace_id,
+                "authority": "receptionist read of provenance-checked memory"}
+
+    def policy_decision(self, customer_id: str, request: str) -> dict[str, Any]:
+        """Knowledge base gates a real decision: refund policy lookup."""
+        hits = self.store.search_knowledge("refund owner approval policy", "support-agent")
+        evidence = [h.text for h in hits[:3]]
+        requires_owner = any("refund" in e.lower() and "owner" in e.lower() for e in evidence)
+        if not requires_owner:
+            item = self._pending("policy", request, customer_id, request, "support-agent")
+            trace = self._trace("support-agent", "refund policy not found in knowledge",
+                                evidence, "no policy, no promise", "escalate",
+                                "pending owner; knowledge lookup found no refund rule")
+            return {"agent": "support-agent", "knowledge_gated": True,
+                    "reply": "I cannot find a refund rule in shop knowledge, so I will not promise one. Escalated to the owner.",
+                    "evidence": evidence, "pending_owner_id": item["id"],
+                    "trace_id": trace.trace_id, "authority": "owner decides absent policy"}
+        item = self._pending("policy", request, customer_id, request, "support-agent")
+        trace = self._trace("support-agent", "refund request held by knowledge policy",
+                            evidence, "knowledge policy: refunds require owner approval",
+                            "hold refund", "blocked pending owner per knowledge base")
+        self.store.add_conversation("support-agent", request,
+            "Shop policy in our knowledge base requires owner approval for refunds, so I have queued it.",
+            {"customer_id": customer_id, "synthetic": True, "pending_owner_id": item["id"]},
+            reasoning="Knowledge lookup returned refund owner-approval rule; gating on it.",
+            plan=["search knowledge base", "apply refund policy", "queue for owner"])
+        return {"agent": "support-agent", "knowledge_gated": True,
+                "reply": "Shop policy requires owner approval for refunds, so I have queued your request for the owner. No refund promised yet.",
+                "evidence": evidence, "pending_owner_id": item["id"],
+                "trace_id": trace.trace_id,
+                "authority": "knowledge policy: owner approves refunds"}
+
     # --- Receptionist: capture only. Never invents price or booking. ---
     def receptionist_intake(self, customer_id: str, message: str) -> dict[str, Any]:
         hit = _safety_hit(message)
         if hit:
             return self._safety_escalation("receptionist-agent", customer_id, message, hit)
+        mixed = _equipments(message)
+        if len(mixed) > 1:
+            return self._clarification("receptionist-agent", customer_id, message, mixed)
         asks_price, asks_booking = _asks_price_or_booking(message)
         evidence = [r.text for r in self.store.search(message, "receptionist-agent")[:3]]
         pending_id = None
@@ -757,7 +879,14 @@ class Shop:
                     raw = ast.literal_eval(raw)
                 except (ValueError, SyntaxError):
                     raw = None
-        provenance = raw if isinstance(raw, dict) else meta
+        if not isinstance(raw, dict):
+            return None
+        provenance = raw
+        writer = meta.get("agent_id")
+        if writer not in ("support-agent", "owner-agent"):
+            return None
+        if writer != provenance.get("source_agent"):
+            return None
         if provenance.get("issue_key") != issue_key:
             return None
         if provenance.get("source_agent") not in ("support-agent", "owner-agent"):
@@ -780,6 +909,9 @@ class Shop:
         hit = _safety_hit(issue)
         if hit:
             return self._safety_escalation("support-agent", customer_id, issue, hit)
+        mixed = _equipments(issue)
+        if len(mixed) > 1:
+            return self._clarification("support-agent", customer_id, issue, mixed)
         hits = self.store.search(issue, "support-agent")
         trusted = [t for t in (self._trusted_fix(h, issue) for h in hits) if t]
         if trusted:
@@ -824,7 +956,10 @@ class Shop:
                     "pending_owner_id": item["id"],
                     "authority": "owner decides unknown issues",
                     "trace_id": trace.trace_id}
-        fix_text = (f"SOLVED FIX [{play['issue_key']}]: {issue} -> {play['fix']} "
+        # Canonical playbook text only: raw customer wording never enters
+        # trusted memory, so appended instructions cannot be replayed.
+        canonical = play.get("canonical_issue") or play["issue_key"]
+        fix_text = (f"SOLVED FIX [{play['issue_key']}]: {canonical} -> {play['fix']} "
                     f"Safety: {play['safety']}")
         provenance = {"synthetic": True, "source_agent": "support-agent",
                       "customer_id": customer_id, "issue_key": play["issue_key"],
@@ -881,13 +1016,16 @@ class Shop:
                 "round_trip_verified": True, "store": self.store.label}
 
     def _match_playbook(self, issue: str) -> dict[str, Any] | None:
-        lowered = issue.lower()
         equipment = _equipment(issue)
+        terms = _terms(issue)
         for play in self.seed["playbook"]:
             play_equipment = play["issue_key"].split("-")[0]
-            if equipment is not None and equipment != play_equipment:
+            if equipment != play_equipment:
                 continue
-            if sum(1 for term in play["match_terms"] if term in lowered) >= 2:
+            symptom_terms = set()
+            for term in play.get("symptom_terms", []):
+                symptom_terms |= _terms(term)
+            if len(terms & symptom_terms) >= 2:
                 return play
         return None
 
@@ -911,8 +1049,27 @@ class Shop:
             if item.get("id") == item_id:
                 if item["status"] != "pending_owner":
                     raise ValueError(f"owner item {item_id} already {item['status']}")
-                item["status"] = "approved" if approve else "rejected"
                 detail = item.get("detail") or item.get("message", "")
+                if item["kind"] == "safety":
+                    # Safety is acknowledged and escalated, never approved
+                    # as a fix and never promoted.
+                    item["status"] = "acknowledged_escalated"
+                    memory = self.store.add_memory(
+                        f"OWNER ACKNOWLEDGED SAFETY ESCALATION: {detail}",
+                        "owner-agent", {"synthetic": True, "source_agent": "owner-agent",
+                                        "item_id": item_id, "decision": "acknowledged_escalated"})
+                    trace = self._trace("owner-agent", f"safety acknowledged: {detail}",
+                                        [detail], "owner only; safety never becomes an approved fix",
+                                        "acknowledge escalation", "escalated, not applied, not promoted")
+                    self.store.add_conversation("owner-agent", f"Decide safety: {detail}",
+                        "Owner acknowledged the safety escalation. No fix approved.",
+                        {"synthetic": True, "item_id": item_id},
+                        reasoning="Safety items are acknowledged, never promoted as fixes.",
+                        plan=["acknowledge", "keep escalation open for human"])
+                    return {**item, "applied": False, "trace_id": trace.trace_id,
+                            "promotion": {"attempted": False, "status": "not_promoted_safety"},
+                            "readback_evidence": [], "authority": "owner only"}
+                item["status"] = "approved" if approve else "rejected"
                 verdict = "APPROVED" if approve else "REJECTED"
                 memory = self.store.add_memory(
                     f"OWNER {verdict} {item['kind'].upper()}: {detail}",
@@ -978,9 +1135,14 @@ def run_demo(store: ContextStore, emit: Callable[[str], None] = print) -> dict[s
                   "when it tries to empty.")
     steps.append(("3 same issue in different words, Synthetic Customer B: reuse, no intake restart",
                   shop.support_solve("synthetic-customer-b", paraphrase)))
+    steps.append(("3a cross-agent handoff: receptionist reads the fix support wrote",
+                  shop.receptionist_repeat_lookup("synthetic-customer-b", paraphrase)))
     steps.append(("3b safety look-alike refused: dryer gas and smoke escalates, no fix",
                   shop.support_solve("synthetic-customer-b",
                                      "My dryer runs but I smell gas and see smoke.")))
+    steps.append(("3c knowledge policy gates a refund request",
+                  shop.policy_decision("synthetic-customer-b",
+                                       "I want a refund for the service call.")))
     steps.append(("4 receptionist price question: no invented price",
                   shop.receptionist_intake("synthetic-customer-b",
                                            "How much will it cost and can you book me tomorrow?")))
@@ -998,7 +1160,11 @@ def run_demo(store: ContextStore, emit: Callable[[str], None] = print) -> dict[s
     for trace in shop.traces:
         emit(json.dumps(asdict(trace), indent=2))
     repeat = next(r for title, r in steps if title.startswith("3 "))
-    assert repeat["reused_prior_fix"] and repeat["intake_skipped"], "repeat issue did not reuse memory"
+    if not (repeat["reused_prior_fix"] and repeat["intake_skipped"]):
+        raise ContextStoreError(
+            "DEMO FAILED: repeat issue did not reuse memory. "
+            f"reused_prior_fix={repeat.get('reused_prior_fix')} "
+            f"intake_skipped={repeat.get('intake_skipped')} reply={repeat.get('reply')!r}")
     emit("\nDEMO RESULT: repeat issue reused prior fix without restarting intake.")
     return {"store": store.label,
             "steps": [{"title": t, "result": r} for t, r in steps],

@@ -8,6 +8,7 @@ SYNTHETIC DEMO DATA ONLY. No real people, customers, phone numbers, or businesse
 - Search shared context before solving a support issue.
 - Write every solved fix to shared memory with provenance.
 - Escalate safety, price, booking, and policy changes to the owner.
+- Refunds require owner approval before any refund is promised.
 - Receptionist captures intake only. Support solves non-consequential issues.
   Owner approves price, booking, and policy changes.
 
