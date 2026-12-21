@@ -23,7 +23,21 @@
         "humming",
         "standing water"
       ],
+      "required_symptom_groups": 2,
       "safety": "Unplug the washer before opening the filter housing.",
+      "symptom_groups": [
+        [
+          "drain"
+        ],
+        [
+          "humming"
+        ],
+        [
+          "standing water",
+          "water drum",
+          "water washer"
+        ]
+      ],
       "symptom_terms": [
         "drain",
         "humming",
@@ -43,8 +57,17 @@
         "source_agent": "support-agent",
         "synthetic": true
       },
+      "required_symptom_groups": 1,
       "safety": "Unplug the dryer before testing components.",
       "source_agent": "support-agent",
+      "symptom_groups": [
+        [
+          "runs"
+        ],
+        [
+          "no heat"
+        ]
+      ],
       "symptom_terms": [
         "runs",
         "no heat"

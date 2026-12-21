@@ -574,3 +574,44 @@ class ReviewSlice3Test(unittest.TestCase):
         self.assertTrue(result.get("handoff"))
         self.assertEqual(result["provenance"]["written_by"], "support-agent")
         self.assertEqual(result["provenance"]["read_by"], "receptionist-agent")
+
+
+class ReviewSlice4Test(unittest.TestCase):
+    def test_paraphrases_reuse_never_solve_twice(self):
+        shop = Shop(LocalDevStore(load_seed()))
+        first = shop.support_solve("synthetic-customer-a", ISSUE)
+        self.assertFalse(first["reused_prior_fix"])
+        for msg in ["My washer drains slowly and the water just sits there",
+                    "Washer drain is clogged and there's water in the tub",
+                    "washer water sits in the drum and won't drain"]:
+            result = shop.support_solve("synthetic-customer-b", msg)
+            self.assertTrue(result["reused_prior_fix"], msg)
+        memories = [r for r in shop.store.records
+                    if r.source == "memory" and "washer-drain-hum" in r.text]
+        self.assertEqual(len(memories), 1)
+
+    def test_search_knowledge_fail_loud(self):
+        fake = SearchIntegrityFakeTest()
+        for payload in [{}, {"unexpected": []}, {"results": "nope"},
+                        {"results": [{"no_text": 1}]}, {"results": [42]}]:
+            store = fake._store_with_payload(payload)
+            store._resolve_datapack_id = lambda agent_id: "synthetic-datapack"
+            with self.assertRaises(ContextStoreError, msg=str(payload)):
+                store.search_knowledge("refund policy", "support-agent")
+        store = fake._store_with_payload({"results": []})
+        store._resolve_datapack_id = lambda agent_id: "synthetic-datapack"
+        self.assertEqual(store.search_knowledge("refund policy", "support-agent"), [])
+
+    def test_receptionist_and_dryer_widen(self):
+        for msg in ["Any openings this week", "Can you squeeze me in",
+                    "When can I bring it in?", "Can I drop it off tomorrow",
+                    "Can I get my money back?"]:
+            shop = Shop(LocalDevStore(load_seed()))
+            result = shop.receptionist_intake("synthetic-customer-b", msg)
+            self.assertIsNotNone(result["pending_owner_id"], msg)
+        shop = Shop(LocalDevStore(load_seed())); shop.load_knowledge()
+        refund = shop.policy_decision("synthetic-customer-b", "Can I get my money back?")
+        self.assertTrue(refund["knowledge_gated"])
+        for msg in ["My dryer doesn't heat", "Dryer is cold after a full cycle"]:
+            shop = Shop(LocalDevStore(load_seed()))
+            self.assertTrue(shop.support_solve("synthetic-customer-b", msg)["reused_prior_fix"], msg)

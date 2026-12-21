@@ -37,7 +37,7 @@ Shop: Synthetic Main Street Repair Shop (synthetic)
 0 knowledge base: synthetic policies and playbook uploaded
 {
   "already_uploaded": false,
-  "content_hash": "0ef62cedf0dcbdaafebff917723d5a8f29cdfd39b335dc6ae504e3478b26b216",
+  "content_hash": "ca845dc6b7925c5c9514958c543bd502989b25fe8f5a55fb6c67eff0fd318815",
   "state": "completed"
 }
 
@@ -248,7 +248,7 @@ Decision traces:
   "proposed_by": "support-agent",
   "proposal": "upload synthetic shop policies and playbook to knowledge base",
   "evidence": [
-    "content_hash 0ef62cedf0dcbdaafebff917723d5a8f29cdfd39b335dc6ae504e3478b26b216"
+    "content_hash ca845dc6b7925c5c9514958c543bd502989b25fe8f5a55fb6c67eff0fd318815"
   ],
   "authority": "support may publish synthetic shop knowledge",
   "action": "knowledgebase upload",

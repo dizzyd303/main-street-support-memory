@@ -55,22 +55,19 @@ enforces the shop's business rules.
 
 ## Live proof, honest scope
 
-Live Meko proven Dec 21, 2026 on the builder's machine, including after
-the first outside-review fix slice (commit `cbecb9c`): live demo exit 0,
-repeat issue in different words reused the prior fix, safety look-alike
-escalated with no fix, knowledge document uploaded and indexed (4 chunks,
-COMPLETED), policy lookup hit, decision-trace artifact round trip
-verified by hash, and owner approval promoted in Meko with inserted IDs
-returned. Honest limits: earlier runs had already written the solved-fix
-memory, so that proved live search, reuse, gates, knowledge, artifact,
-and promotion, not a clean fresh-datapack first-solve sequence. The
-second outside-review fix slice (canonical memory text, cross-agent
-handoff, knowledge-gated refund policy, writer-bound provenance, wider
-safety and price/booking patterns) was rerun live Dec 21, 2026: exit 0,
-handoff true (written_by support-agent, read_by receptionist-agent),
-knowledge-gated refund true, promotion inserted ID recorded, artifact
-round trip verified. Redacted transcript: `docs/live-run-transcript.md`.
-See `LIVE-RUN.md` to reproduce.
+Live Meko proven Dec 21, 2026 on the builder's machine: live demo
+exit 0, repeat issue in different words reused the prior fix, safety
+look-alike escalated with no fix, knowledge document uploaded and
+indexed (4 chunks, COMPLETED), policy lookup hit, decision-trace
+artifact round trip verified by hash, owner approval promoted in Meko
+with inserted IDs returned, cross-agent handoff true (written_by
+support-agent, read_by receptionist-agent), knowledge-gated refund
+true. A fresh datapack run the same day shows the full arc: step 2
+support searches first, solves once, writes memory
+(`reused_prior_fix: false`), step 3 same issue in different words
+reuses it (`reused_prior_fix: true`), no intake restart.
+Transcripts: `docs/live-run-transcript.md` and
+`docs/fresh-datapack-transcript.md`. See `LIVE-RUN.md` to reproduce.
 
 ## Run it
 

@@ -82,7 +82,8 @@ SYNONYMS = {
     "laundry": "washer", "washing": "washer",
     "fridge": "refrigerator", "freezer": "refrigerator",
     "leaking": "leak", "leaks": "leak", "leaked": "leak",
-    "sitting": "standing", "pooling": "standing", "pooled": "standing",
+    "sitting": "standing", "sits": "standing", "sit": "standing",
+    "clogged": "drain", "clog": "drain", "clogs": "drain", "pooling": "standing", "pooled": "standing",
     "droning": "hum", "drone": "hum", "buzzing": "hum", "buzzes": "hum",
     "buzz": "hum", "tub": "washer", "full": "standing", "stays": "standing",
     "stay": "standing", "remains": "standing", "won": "will",
@@ -115,6 +116,7 @@ PRICE_PATTERNS = [
     r"\bfees?\b", r"\brates?\b", r"\$\s*\d", r"what'?s the damage",
     r"what would (?:that|it) run", r"\bestimates?\b", r"\bballpark\b",
     r"is (?:the )?(?:service|it|repair) free", r"\bfree of charge\b", r"\brefunds?\b",
+    r"money back",
 ]
 BOOKING_PATTERNS = [
     r"\bbook(?:ing|ed)?\b", r"\bappointment\b", r"\bschedul\w*\b",
@@ -129,6 +131,7 @@ BOOKING_PATTERNS = [
     r"how soon can you (?:get here|come|fix)", r"house calls?", r"tech(?:nician)? (?:is )?available",
     r"how long until", r"need someone (?:today|tomorrow|now)", r"\bavailability\b",
     r"on the calendar", r"pencil me in", r"swing by", r"someone (?:today|tomorrow)",
+    r"\bopenings?\b", r"squeeze me in", r"bring it in", r"drop it off",
 ]
 
 
@@ -640,24 +643,40 @@ class MekoStore:
             "datapack_id": self._resolve_datapack_id(agent_id),
             "conversation_id": self._ensure_conversation(agent_id), "limit": 10}),
             "knowledgebase_search")
-        items: Any = []
+        # Fail loud: a malformed shape must never read as "no policy found".
         if isinstance(payload, list):
             items = payload
         elif isinstance(payload, dict):
-            items = payload.get("results") or payload.get("items") or []
+            if "results" in payload:
+                items = payload["results"]
+            elif "items" in payload:
+                items = payload["items"]
+            else:
+                raise ContextStoreError(
+                    f"Malformed knowledgebase_search result: no results/items in {str(payload)[:500]}")
             if isinstance(items, dict):
-                items = items.get("knowledge_base") or []
+                if "knowledge_base" not in items:
+                    raise ContextStoreError(
+                        f"Malformed knowledgebase_search result: {str(payload)[:500]}")
+                items = items["knowledge_base"]
+        else:
+            raise ContextStoreError(f"Malformed knowledgebase_search result: {str(payload)[:500]}")
         if not isinstance(items, list):
             raise ContextStoreError(f"Malformed knowledgebase_search result: {str(payload)[:500]}")
         records = []
         for item in items:
             if isinstance(item, dict):
-                text = item.get("text") or item.get("content") or item.get("chunk_text") or item.get("chunk") or ""
-                if text:
-                    records.append(Record(str(text), "knowledge_base",
-                                          float(item.get("score") or 0), item))
+                text = item.get("text") or item.get("content") or item.get("chunk_text") or item.get("chunk")
+                if not text or not isinstance(text, str):
+                    raise ContextStoreError(
+                        f"Malformed knowledgebase_search item with no text: {str(item)[:300]}")
+                records.append(Record(text, "knowledge_base",
+                                      float(item.get("score") or 0), item))
             elif isinstance(item, str) and item:
                 records.append(Record(item, "knowledge_base"))
+            else:
+                raise ContextStoreError(
+                    f"Malformed knowledgebase_search item: {str(item)[:300]}")
         return records
 
     def put_artifact(self, filename: str, content: bytes, content_type: str,
@@ -792,7 +811,7 @@ class Shop:
 
     def policy_decision(self, customer_id: str, request: str) -> dict[str, Any]:
         """Knowledge base gates a real decision, driven by request text."""
-        if not re.search(r"\brefunds?\b", request.lower()):
+        if not re.search(r"\brefunds?\b|money back", request.lower()):
             return {"agent": "support-agent", "knowledge_gated": False,
                     "reply": "That request does not ask for a refund, so no refund policy applies.",
                     "evidence": [], "pending_owner_id": None,
@@ -872,6 +891,34 @@ class Shop:
                 return entry
         return None
 
+    @staticmethod
+    def _symptom_match(entry: dict[str, Any], issue: str) -> list[str]:
+        """One symptom gate shared by reuse and playbook matching.
+
+        Returns matched symptom groups. Reuse and first-solve must agree,
+        or a paraphrase gets solved twice and duplicate memory written.
+        """
+        lowered = issue.lower()
+        if entry.get("issue_key") != "dryer-no-heat" and re.search(
+                r"\b(?:no|not|never|without)\s+(?:\w+\s+){0,2}?(?:water|noise|hum\w*|standing)\b",
+                lowered):
+            return []
+        terms = _terms(issue)
+        groups = entry.get("symptom_groups") or [[s] for s in entry.get("symptom_terms", [])]
+        matched = []
+        for group in groups:
+            for phrase in group:
+                if phrase == "no heat":
+                    if re.search(r"\b(?:no|not|never|without|doesn'?t|does not|isn'?t)\b[^.?!]{0,20}\bheat\w*\b|\bcold\b|no heat", lowered):
+                        matched.append(phrase); break
+                    continue
+                phrase_terms = _terms(phrase)
+                if phrase_terms and phrase_terms <= terms:
+                    matched.append(phrase); break
+        required = entry.get("required_symptom_groups", 2)
+        return matched if len(matched) >= required else []
+
+
     def _trusted_fix(self, record: Record, issue: str) -> dict[str, Any] | None:
         """Reuse gate: memory only, writer-bound provenance, symptom gate.
 
@@ -914,27 +961,8 @@ class Shop:
         fix_equipment = issue_key.split("-")[0]
         if issue_equipment is None or fix_equipment != issue_equipment:
             return None
-        # Negated symptoms are the opposite issue, not a match. Dryer
-        # "no heat" is itself the catalog symptom, handled by its entry.
-        lowered = issue.lower()
-        if issue_key != "dryer-no-heat" and re.search(
-                r"\b(?:no|not|never|without)\s+(?:\w+\s+){0,2}?(?:water|noise|hum\w*|standing)\b",
-                lowered):
-            return None
-        terms = _terms(issue)
-        groups = 0
-        matched = []
-        for phrase in entry.get("symptom_terms", []):
-            phrase_terms = _terms(phrase)
-            # "no heat": stopword removal leaves {heat}; require heat term
-            # plus a negation/no-heat wording in the raw issue.
-            if phrase == "no heat":
-                if "heat" in terms and re.search(r"\b(?:no|not|never|without)\b[^.?!]{0,20}\bheat\b|\bcold\b", lowered):
-                    groups += 1; matched.append(phrase)
-                continue
-            if phrase_terms and phrase_terms <= terms:
-                groups += 1; matched.append(phrase)
-        if groups < 2:
+        matched = self._symptom_match(entry, issue)
+        if not matched:
             return None
         canonical_issue = entry.get("canonical_issue") or entry.get("issue") or issue_key
         canonical_text = (f"SOLVED FIX [{issue_key}]: {canonical_issue} -> {entry['fix']} "
@@ -978,6 +1006,31 @@ class Shop:
                     "authority": "support reuse of provenance-checked memory",
                     "trace_id": trace.trace_id}
         play = self._match_playbook(issue)
+        if play is not None:
+            # Never solve twice: a trusted fix for this issue_key already
+            # in memory wins over a fresh playbook solve, so no duplicate
+            # memory is ever written for the same issue.
+            canonical = play.get("canonical_issue") or play["issue_key"]
+            existing = [x for x in (self._trusted_fix(h, canonical) for h in hits) if x]
+            if existing:
+                best = existing[0]
+                reply = f"We have seen this before, so no need to restart intake. Known fix: {best['canonical_text']}"
+                trace = self._trace("support-agent", "reuse prior fix, duplicate solve refused",
+                                    [best["canonical_text"]],
+                                    "trusted fix exists for issue_key; never write a second one",
+                                    "apply known fix", "repeat issue solved from memory")
+                self.store.add_conversation("support-agent", issue, reply,
+                    {"customer_id": customer_id, "synthetic": True,
+                     "issue_key": best["issue_key"]},
+                    reasoning="Playbook matched an issue_key already in trusted memory; reusing instead of solving twice.",
+                    plan=["search shared context first", "reuse existing fix", "write no duplicate memory"])
+                return {"agent": "support-agent", "reply": reply, "reused_prior_fix": True,
+                        "intake_skipped": True, "evidence": [best["canonical_text"]],
+                        "provenance": {"source": "memory", "issue_key": best["issue_key"],
+                                       "source_agent": best["source_agent"],
+                                       "equipment": best["equipment"], "overlap": best["overlap"]},
+                        "authority": "support reuse of provenance-checked memory",
+                        "trace_id": trace.trace_id}
         if play is None:
             reply = "No known fix in shared context and no playbook match. Escalating to the owner with the full trace."
             item = self._pending("unknown_issue", issue, customer_id, issue, "support-agent")
@@ -1056,19 +1109,11 @@ class Shop:
                 "round_trip_verified": True, "store": self.store.label}
 
     def _match_playbook(self, issue: str) -> dict[str, Any] | None:
-        if re.search(r"\b(?:no|not|never|without)\s+(?:\w+\s+){0,2}?(?:water|noise|hum\w*|standing)\b",
-                     issue.lower()):
-            return None
         equipment = _equipment(issue)
-        terms = _terms(issue)
         for play in self.seed["playbook"]:
-            play_equipment = play["issue_key"].split("-")[0]
-            if equipment != play_equipment:
+            if equipment != play["issue_key"].split("-")[0]:
                 continue
-            symptom_terms = set()
-            for term in play.get("symptom_terms", []):
-                symptom_terms |= _terms(term)
-            if len(terms & symptom_terms) >= 2:
+            if self._symptom_match(play, issue):
                 return play
         return None
 
