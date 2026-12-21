@@ -615,3 +615,69 @@ class ReviewSlice4Test(unittest.TestCase):
         for msg in ["My dryer doesn't heat", "Dryer is cold after a full cycle"]:
             shop = Shop(LocalDevStore(load_seed()))
             self.assertTrue(shop.support_solve("synthetic-customer-b", msg)["reused_prior_fix"], msg)
+
+
+class DetectorReviewTest(unittest.TestCase):
+    """Detector review findings, Dec 21, 2026: exact phrases plus variants."""
+
+    def shop(self):
+        return Shop(LocalDevStore(load_seed()))
+
+    def test_safety_must_hit_exact_and_variants(self):
+        danger = [
+            # Exact review phrases.
+            "There is a faint smell like rotten eggs near the gas dryer.",
+            "A flash came out of the socket when I plugged it in.",
+            "The plug got wet and the washer tripped the breaker.",
+            "The dryer vent is blocked and the cabinet is very hot.",
+            # Near variants.
+            "It smells like rotten eggs by the dryer",
+            "A sulfur smell near the furnace",
+            "There was a flash from the outlet when I turned it on",
+            "The socket flashed when I plugged the washer in",
+            "The outlet got wet behind the washer",
+            "Wet plug on the dryer cord",
+            "The breaker keeps tripping when the washer runs",
+            "The breaker tripped twice today",
+            "Blocked vent and the dryer cabinet is hot",
+            "The vent is clogged and the dryer feels hot",
+        ]
+        for msg in danger:
+            result = self.shop().support_solve("synthetic-customer-a", msg)
+            self.assertTrue(result.get("safety_escalated"), msg)
+
+    def test_safety_mere_fuel_mention_no_hit(self):
+        safe = [
+            "The dryer is gas-powered and will not heat.",
+            "My gas-powered dryer won't heat",
+            "The electric dryer will not heat",
+            "It is a propane-powered furnace and the fan is loud",
+        ]
+        for msg in safe:
+            result = self.shop().support_solve("synthetic-customer-a", msg)
+            self.assertFalse(result.get("safety_escalated"), msg)
+        # Hazard words with a fuel mention still escalate.
+        result = self.shop().support_solve(
+            "synthetic-customer-a",
+            "The gas-powered dryer smells like rotten eggs")
+        self.assertTrue(result.get("safety_escalated"))
+
+    def test_price_booking_must_hit_exact_and_variants(self):
+        asks = [
+            # Exact review phrases.
+            "What will it run me if I pay cash?",
+            "I need a technician this afternoon.",
+            "Can someone come Friday?",
+            "Can you put me down for a service call?",
+            # Near variants.
+            "What'll it run me?",
+            "What does that run?",
+            "I need a tech tomorrow",
+            "Can someone come Monday?",
+            "Could someone come this afternoon?",
+            "Put me down for Thursday",
+            "I need to schedule a service call",
+        ]
+        for msg in asks:
+            result = self.shop().receptionist_intake("synthetic-customer-a", msg)
+            self.assertIsNotNone(result["pending_owner_id"], msg)

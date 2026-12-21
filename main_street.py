@@ -110,11 +110,27 @@ SAFETY_PATTERNS = [
     r"rubber[^.?!]{0,40}\bhot\b", r"\bco detector\b", r"carbon monoxide detector",
     r"\boverheat(?:ing|ed|s)?\b", r"\bscorch(?:ed|ing)?\b", r"burn mark",
     r"water[^.?!]{0,40}(?:power cord|plug|cord)", r"(?:power cord|plug)[^.?!]{0,40}water",
+    # Detector review Dec 21, 2026: hazard phrasings customers actually use.
+    r"rotten eggs?", r"smell[^.?!]{0,30}\b(?:sulfur|sulphur)\b",
+    r"\b(?:sulfur|sulphur)\b[^.?!]{0,30}smell",
+    r"\bflash(?:es|ed)?\b[^.?!]{0,40}\b(?:socket|outlet|plug)\b",
+    r"\b(?:socket|outlet|plug)\b[^.?!]{0,40}\bflash(?:es|ed)?\b",
+    r"\barc(?:ing|ed|s)?\b[^.?!]{0,30}\b(?:socket|outlet|plug|wire)\b",
+    r"\bwet\b[^.?!]{0,30}\b(?:plug|outlet|socket|power cord|cord)\b",
+    r"\b(?:plug|outlet|socket|power cord|cord)\b[^.?!]{0,30}\bwet\b",
+    r"\b(?:tripped|trips|tripping|keeps tripping)\b[^.?!]{0,30}\bbreaker\b",
+    r"\bbreaker\b[^.?!]{0,30}\b(?:tripped|trips|tripping)\b",
+    r"(?:blocked|clogged)\s+(?:dryer\s+)?vent[^.?!]{0,60}\bhot\b",
+    r"vent[^.?!]{0,20}(?:blocked|clogged)[^.?!]{0,60}\bhot\b",
+    r"\bhot\b[^.?!]{0,60}(?:blocked|clogged)\s+(?:dryer\s+)?vent",
+    r"\bhot\b[^.?!]{0,60}vent[^.?!]{0,20}(?:blocked|clogged)",
 ]
 PRICE_PATTERNS = [
     r"\bprice\b", r"\bcost\b", r"\bcharges?\b", r"how much", r"\bquote\b",
     r"\bfees?\b", r"\brates?\b", r"\$\s*\d", r"what'?s the damage",
     r"what would (?:that|it) run", r"\bestimates?\b", r"\bballpark\b",
+    r"what(?:'ll| will| would| does| did)?\s+(?:it|that|this)\s+run\b",
+    r"\brun me\b", r"what(?:'s| is) it gonna (?:cost|run)",
     r"is (?:the )?(?:service|it|repair) free", r"\bfree of charge\b", r"\brefunds?\b",
     r"money back",
 ]
@@ -132,6 +148,14 @@ BOOKING_PATTERNS = [
     r"how long until", r"need someone (?:today|tomorrow|now)", r"\bavailability\b",
     r"on the calendar", r"pencil me in", r"swing by", r"someone (?:today|tomorrow)",
     r"\bopenings?\b", r"squeeze me in", r"bring it in", r"drop it off",
+    # Detector review Dec 21, 2026: plain booking asks without the word booking.
+    r"\bneed (?:a |an )?(?:technician|tech|repairman|serviceman)\b",
+    r"\b(?:can|could|will) someone come\b",
+    r"\bcome (?:on )?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|today)\b",
+    r"\bcome this (?:morning|afternoon|evening)\b",
+    r"put me down for", r"\bservice calls?\b",
+    r"\b(?:technician|tech) this (?:morning|afternoon|evening)\b",
+    r"get me in (?:on )?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|today)\b",
 ]
 
 
@@ -175,6 +199,15 @@ def _safety_hit(text: str) -> str | None:
     # "not a gas problem", "gas dryer won't heat" (no smell or leak).
     lowered = re.sub(r"\b(?:not|no|isn'?t|never)\s+(?:a\s+)?gas\s+(?:problem|issue|leak|smell)\b", " ", lowered)
     lowered = re.sub(r"\bgas\s+(?:dryer|washer|oven|stove|range|furnace)\b", "appliance", lowered)
+    # Fuel/power type alone is not a hazard: "gas-powered dryer will not
+    # heat", "electric dryer". Hazard words (smell, leak, smoke) still hit.
+    lowered = re.sub(
+        r"\b(?:gas|propane|electric)[-\s]powered\s+"
+        r"(?:dryer|washer|oven|stove|range|furnace|water heater|appliance)?\b",
+        "appliance", lowered)
+    lowered = re.sub(
+        r"\belectric\s+(?:dryer|washer|oven|stove|range|furnace|water heater)\b",
+        "appliance", lowered)
     lowered = re.sub(r"\bburnt\s+out\b", "worn out", lowered)
     for pattern in SAFETY_PATTERNS:
         match = re.search(pattern, lowered)
