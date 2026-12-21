@@ -1,4 +1,4 @@
-"""Main Street support memory: ContextCon first slice.
+"""Main Street Call Support Memory: ContextCon first slice.
 
 Deterministic agent shell over a governed ContextStore. Live mode uses Meko
 MCP over HTTP and fails loud. Local dev mode is explicit and labeled NOT MEKO.
@@ -444,7 +444,7 @@ class MekoStore:
             created = self._call_tool("conversation_create", self._args({
                 "agent_id": agent_id,
                 "session_id": f"main-street-{uuid.uuid4().hex[:12]}",
-                "title": "Main Street support memory demo (synthetic)"}, datapack=False))
+                "title": "Main Street Call Support Memory demo (synthetic)"}, datapack=False))
             payload = self._tool_payload(created, "conversation_create")
             cid = payload.get("conversation_id") or payload.get("id") if isinstance(payload, dict) else None
             if not cid:
@@ -1273,7 +1273,7 @@ def run_demo(store: ContextStore, emit: Callable[[str], None] = print) -> dict[s
 def render_page(store_label: str, result: dict[str, Any] | None = None,
                 error: str | None = None) -> str:
     esc = html.escape
-    body = [f"<h1>Main Street Support Memory</h1>",
+    body = [f"<h1>Main Street Call Support Memory</h1>",
             f"<p>ContextCon theme: Never Solve It Twice. Store: <strong>{esc(store_label)}</strong>. "
             "Synthetic shop only.</p>",
             "<p><strong>Receptionist</strong> captures only. <strong>Support</strong> searches "
@@ -1316,7 +1316,7 @@ def render_page(store_label: str, result: dict[str, Any] | None = None,
                         f"Outcome: {esc(t['outcome'])}.</p>")
         body.append("</section>")
     return ("<!doctype html><html><head><meta charset='utf-8'>"
-            "<title>Main Street Support Memory</title></head><body>"
+            "<title>Main Street Call Support Memory</title></head><body>"
             + "".join(body) + "</body></html>")
 
 
@@ -1357,7 +1357,7 @@ def serve(local_dev: bool, port: int) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Main Street support memory (ContextCon slice)")
+    parser = argparse.ArgumentParser(description="Main Street Call Support Memory (ContextCon slice)")
     parser.add_argument("--local-dev", action="store_true",
                         help="offline local store, labeled NOT MEKO. Without this flag, live Meko is required.")
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8765")))

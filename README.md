@@ -1,8 +1,11 @@
-# Main Street Support Memory
+# Main Street Call Support Memory
 
 ContextCon theme 02, Agentic support: Never Solve It Twice.
 Public repo: https://github.com/dizzyd303/main-street-support-memory
-Synthetic shop only. No real customer data, no private data.
+Synthetic shop: Young Family Repair, a family appliance repair shop.
+No real customer data, no private data. Intake is text/simulated calls
+in this slice; a voice layer is planned, not wired, and no live phone
+line is claimed.
 
 Three agents share one governed Meko context:
 

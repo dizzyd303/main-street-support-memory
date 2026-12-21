@@ -1,4 +1,4 @@
-# Synthetic Main Street Repair Shop: policies and playbook
+# Young Family Repair (synthetic): policies and playbook
 
 SYNTHETIC DEMO DATA ONLY. No real people, customers, phone numbers, or businesses.
 
