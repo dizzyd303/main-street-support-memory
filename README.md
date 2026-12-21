@@ -1,133 +1,126 @@
-# Main Street Support Memory (ContextCon first slice)
+# Main Street Support Memory
 
-Working title only, branding not locked. ContextCon theme 02, Agentic support:
-Never Solve It Twice. Synthetic shop only. No real customer data, no SIC core,
-no private data.
+ContextCon theme 02, Agentic support: Never Solve It Twice.
+Public repo: https://github.com/dizzyd303/main-street-support-memory
+Synthetic shop only. No real customer data, no private data.
 
-## What this slice is
+Three agents share one governed Meko context:
 
-Three deterministic agents share one governed context store:
+- **Receptionist** captures intake only. It cannot quote a price or confirm
+  a booking; those requests enter the owner queue with an ID.
+- **Support** searches shared context before solving. A repeat issue, even
+  in different words, reuses the prior fix without restarting intake.
+- **Owner** approves or rejects price, booking, policy, and safety items.
+  Only the owner agent can decide; decisions are written to memory, read
+  back, and approved decisions are promoted to the shared layer.
 
-- Receptionist: captures intake only. Mechanically cannot quote a price or
-  confirm a booking; those requests go to the owner queue.
-- Support: searches shared context before solving. A repeat issue reuses the
-  prior fix without restarting intake. A new solved fix is written back as
-  governed memory with provenance (source agent, customer id, issue key,
-  evidence searched first).
-- Owner: price, booking, and policy changes stay blocked until the owner
-  approves. Approval writes the decision to shared memory.
+Safety comes first mechanically: gas, smoke, fire, sparks, burning,
+flooding, or electrical terms escalate to owner/emergency guidance before
+any reuse or playbook lookup. No appliance fix is offered.
 
-Every step records a decision trace: proposed by, proposal, evidence,
-authority, action, outcome.
+Reuse is provenance-checked: only a `SOLVED FIX` from the memory bucket,
+with matching issue key, source agent, and synthetic provenance, for the
+same equipment, can be reused. Raw conversation text is never trusted as a
+fix, so a planted customer message cannot poison memory.
 
-No LLM is wired in this slice. Agent decisions are mechanical rules so memory,
-provenance, traces, and the owner gate can be proven without model cost or
-model-provider terms. A model layer can sit on top of the same store later.
+No LLM is wired. Decisions are mechanical rules so memory, provenance,
+traces, and authority can be proven without model cost. A model layer can
+sit on the same store later.
 
-## Honest status
+## Governance boundary
 
-- Proven locally in explicit local-dev mode (labeled NOT MEKO): repeat-issue
-  reuse, owner gate blocks and approves, receptionist invents no price,
-  missing Meko key fails loud, malformed Meko response fails loud.
-- Live Meko first slice proven on Abyss Dec 21, 2026: live search/reuse and
-  owner gates, repeat issue reused prior fix. Honest scope in CONTEXT.md.
-- Next slice built locally, live pending one Orion run on Abyss: knowledge
-  base upload/search, artifact trace export round trip, judge web UI.
-  Fake-transport and local-dev tests pass; no live knowledge/artifact call yet.
-- Not finished, not submitted, no public repo yet.
+Meko stores and shares the context: memory, knowledge base, conversations,
+artifacts, and promotion into the shared layer. This application enforces
+who may do what with that context: search-before-solve, safety escalation,
+reuse provenance checks, and the owner gate. We do not claim Meko itself
+enforces the shop's business rules.
 
-## Run local-dev demo (offline, NOT MEKO)
+## Live proof, honest scope
 
-In a new terminal:
+Live Meko proven Dec 21, 2026 on the builder's machine: live
+`context_search` reuse, owner gate, knowledge document uploaded and
+indexed (4 chunks, COMPLETED), policy lookup hit, and decision-trace
+artifact round trip verified by hash. Honest limit: earlier runs had
+already written the solved-fix memory, so that run proved live search,
+reuse, gates, knowledge, and artifact, not a clean fresh-datapack
+first-solve sequence. Fixes from outside review on Dec 21, 2026 (safety
+escalation, reuse integrity, owner queue IDs, search integrity, explicit
+datapack) are proven by tests and local demo; a fresh live run after those
+fixes is still pending and will be recorded here when it happens.
+
+## Run it
+
+Clone, then in a new terminal from the repo root:
 
 ```bash
-cd ~/workspace/hackathons/contextcon-twilio-2027/app && python3 main_street.py --local-dev demo
+cd main-street-support-memory && python3 main_street.py --local-dev demo
 ```
 
-## Run tests
+Local-dev is an offline store, clearly labeled NOT MEKO.
 
-In a new terminal:
+Tests:
 
 ```bash
-cd ~/workspace/hackathons/contextcon-twilio-2027/app && python3 -m unittest discover -s tests -v
+cd main-street-support-memory && python3 -m unittest discover -s tests -v
 ```
+
+Web UI for judges:
+
+```bash
+cd main-street-support-memory && python3 main_street.py --local-dev serve
+```
+
+Open http://127.0.0.1:8765 and press Run demo. Binds localhost only.
 
 ## Live Meko mode
 
 Environment variables (names only, never commit values):
 
-- `MEKO_API_KEY`: Meko user API key from Settings > API Keys in the Meko
-  portal. Sent as `Authorization: Bearer <key>` with a User-Agent header,
-  per official Meko docs.
-- `MEKO_DATAPACK_ID` or `MEKO_DATAPACK_NAME`: the ContextCon datapack,
-  passed as `datapack_id` on tool calls.
+- `MEKO_API_KEY`: Meko user API key from Settings > API Keys.
+- `MEKO_DATAPACK_ID` or `MEKO_DATAPACK_NAME`: required. Live mode refuses
+  to guess a datapack. Set `MEKO_ALLOW_DEFAULT_DATAPACK=1` only to
+  deliberately use the account default datapack.
 - `MEKO_MCP_URL`: optional, defaults to `https://mcp.mekodata.ai/mcp`.
 
-In a new terminal, after Daniel places the key in the environment himself:
-
 ```bash
-cd ~/workspace/hackathons/contextcon-twilio-2027/app && python3 main_street.py demo
+cd main-street-support-memory && MEKO_API_KEY=... MEKO_DATAPACK_ID=... python3 main_street.py demo
 ```
 
-Without `MEKO_API_KEY` or a datapack, live mode exits with a clear error.
-It never falls back to local memory silently.
+Without the key or datapack, live mode exits with a clear error. It never
+falls back to local memory silently. A failed or malformed search source
+also fails loud; it never reads as "no prior fix".
 
-Meko tools used, per official docs at docs.mekodata.ai/reference/mcp-server
-(checked Dec 21, 2026): `context_search`, `memory_add`,
-`conversation_create`, `conversation_add_message`,
-`knowledgebase_upload_document` (presigned URL, size, SHA-256,
-content_head_base64, already_uploaded idempotent, bounded status polling),
-`knowledgebase_search`, `artifact_put`, `artifact_get` (hash verified). The client speaks MCP
-streamable HTTP JSON-RPC (initialize, notifications/initialized, tools/call)
-and accepts JSON or SSE responses. Any HTTP error, JSON-RPC error, tool
-isError, or malformed body raises and stops the run.
+Meko tools used: `context_search`, `memory_add`, `memory_promote`,
+`conversation_create`, `conversation_add_message` (with `reasoning` and
+`plan` decision-trace fields), `knowledgebase_upload_document`,
+`knowledgebase_document_status`, `knowledgebase_search`, `artifact_put`,
+`artifact_get`, `datapack_list`. The client speaks MCP streamable HTTP
+JSON-RPC and accepts JSON or SSE. Any HTTP, JSON-RPC, tool, or shape error
+raises and stops the run.
 
-Free-tier caution: official Meko pages conflict on free limits, and free
-allowances do not renew. Treat every live search and memory write as metered.
+Free-tier caution: official Meko pages conflict on free limits and free
+allowances do not renew. Treat every live search and write as metered.
 Do not loop the live demo.
 
-Live-mode note: seed policies and the seed prior fix live in `seed.json` for
-local-dev. They are not auto-written to Meko, to avoid duplicate metered
-writes on every run. First live run should seed the datapack once, deliberately,
-then prove search-before-solve against Meko itself.
+## Five-minute demo script
+
+| Time | Show | Judge takeaway |
+|---|---|---|
+| 0:00 | Three agents, one context | Roles and authority |
+| 0:30 | Customer A washer issue, receptionist intake | Capture only, no invented price |
+| 1:15 | Support searches, solves, writes memory | Experience becomes reusable |
+| 2:00 | Customer B, same issue in different words | Already known, intake skipped, provenance shown |
+| 2:45 | Dryer gas and smoke look-alike | Safety escalates, no fix offered |
+| 3:30 | Price and booking ask held, owner approves | Human authority over commitments |
+| 4:15 | Decision traces artifact, hash verified | Evidence of what happened and why |
 
 ## Architecture
 
 - `main_street.py`: agents, traces, owner gate, `ContextStore` interface,
   `LocalDevStore` (explicit `--local-dev` only), `MekoStore` (live MCP).
-- `seed.json`: synthetic shop policies, synthetic customers, one prior fix,
-  one playbook entry. Clearly labeled synthetic, no PII.
-- `tests/test_main_street.py`: repeat issue, owner gate, receptionist,
-  Meko fail-loud, Meko tool-call shape with a fake transport.
-
-## ContextCon mapping
-
-- Use of Meko (30%): shared datapack context across three agents,
-  `context_search` before solving, `memory_add` governed fix writes with
-  provenance, `conversation_add_message` turn capture, decision traces.
-- Impact (25%): small shops stop re-solving the same issue and stop
-  re-asking intake questions the system already knows.
-- Technical execution (20%): mechanical owner gate, fail-loud store,
-  provenance on every memory write, tests.
-- Innovation (15%): authority is part of memory. A fix is reusable, a price
-  is not committable, and the trace shows which is which.
-- Presentation (10%): repeat-issue demo in under five minutes, second
-  customer solved from memory on screen.
-
-## Web UI for judges
-
-In a new terminal, local-dev labeled NOT MEKO:
-
-```bash
-cd ~/workspace/hackathons/contextcon-twilio-2027/app && python3 main_street.py --local-dev serve
-```
-
-Open http://127.0.0.1:8765 and press Run demo. Binds localhost only, port
-from `PORT` env or `--port`. Without `--local-dev`, the same UI runs live
-Meko and fails loud at startup if `MEKO_API_KEY` is missing. No secrets are
-rendered in the page. Structured detail is collapsible under each step.
-
-Demo now also uploads `synthetic-shop-knowledge.md` to the knowledge base
-(idempotent when already uploaded), runs a policy lookup, and exports
-decision traces as an artifact with hash-verified round trip. Local-dev
-artifact files land in `local_artifacts/` labeled local-not-meko.
+- `seed.json`: synthetic shop policies, customers, prior fix, playbook.
+- `synthetic-shop-knowledge.md`: synthetic policies/playbook document
+  uploaded to the knowledge base.
+- `tests/test_main_street.py`: reuse, paraphrase, safety, poisoning
+  refusal, owner queue path, price/booking patterns, search integrity,
+  Meko tool shapes with fake transport, knowledge and artifact flows.

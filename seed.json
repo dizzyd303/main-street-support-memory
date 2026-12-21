@@ -1,1 +1,52 @@
-{"customers":[{"equipment":"front-load washer","id":"synthetic-customer-a","label":"Synthetic Customer A"},{"equipment":"front-load washer","id":"synthetic-customer-b","label":"Synthetic Customer B"}],"notice":"SYNTHETIC DEMO DATA ONLY. No real people, customers, phone numbers, or businesses.","playbook":[{"fix":"Power off, check the drain pump filter for a trapped coin or sock, clear it, then run a drain-only cycle to verify.","issue_key":"washer-drain-hum","match_terms":["washer","drain","humming","standing water"],"safety":"Unplug the washer before opening the filter housing."}],"prior_fixes":[{"fix":"Check the thermal fuse for continuity before replacing the heating element.","issue":"Dryer runs but produces no heat","issue_key":"dryer-no-heat","provenance":"synthetic seed prior fix","source_agent":"support-agent"}],"shop":{"name":"Synthetic Main Street Repair Shop","policies":["Never quote a price or confirm a booking without owner approval.","Search shared context before solving a support issue.","Write every solved fix to shared memory with provenance.","Escalate safety, price, booking, and policy changes to the owner."]},"synthetic":true}
+{
+  "customers": [
+    {
+      "equipment": "front-load washer",
+      "id": "synthetic-customer-a",
+      "label": "Synthetic Customer A"
+    },
+    {
+      "equipment": "front-load washer",
+      "id": "synthetic-customer-b",
+      "label": "Synthetic Customer B"
+    }
+  ],
+  "notice": "SYNTHETIC DEMO DATA ONLY. No real people, customers, phone numbers, or businesses.",
+  "playbook": [
+    {
+      "fix": "Power off, check the drain pump filter for a trapped coin or sock, clear it, then run a drain-only cycle to verify.",
+      "issue_key": "washer-drain-hum",
+      "match_terms": [
+        "washer",
+        "drain",
+        "humming",
+        "standing water"
+      ],
+      "safety": "Unplug the washer before opening the filter housing."
+    }
+  ],
+  "prior_fixes": [
+    {
+      "fix": "Check the thermal fuse for continuity before replacing the heating element.",
+      "issue": "Dryer runs but produces no heat",
+      "issue_key": "dryer-no-heat",
+      "provenance": {
+        "synthetic": true,
+        "source_agent": "support-agent",
+        "issue_key": "dryer-no-heat",
+        "note": "synthetic seed prior fix"
+      },
+      "source_agent": "support-agent"
+    }
+  ],
+  "shop": {
+    "name": "Synthetic Main Street Repair Shop",
+    "policies": [
+      "Never quote a price or confirm a booking without owner approval.",
+      "Search shared context before solving a support issue.",
+      "Write every solved fix to shared memory with provenance.",
+      "Escalate safety, price, booking, and policy changes to the owner."
+    ]
+  },
+  "synthetic": true
+}
