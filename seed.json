@@ -15,6 +15,7 @@
   "playbook": [
     {
       "canonical_issue": "front-load washer humming at the drain with standing water",
+      "equipment": "washer",
       "fix": "Power off, check the drain pump filter for a trapped coin or sock, clear it, then run a drain-only cycle to verify.",
       "issue_key": "washer-drain-hum",
       "match_terms": [
@@ -48,12 +49,14 @@
   "prior_fixes": [
     {
       "canonical_issue": "dryer runs but produces no heat",
+      "equipment": "dryer",
       "fix": "Check the thermal fuse for continuity before replacing the heating element.",
       "issue": "Dryer runs but produces no heat",
       "issue_key": "dryer-no-heat",
       "provenance": {
         "issue_key": "dryer-no-heat",
         "note": "synthetic seed prior fix",
+        "record_type": "solved_fix",
         "source_agent": "support-agent",
         "synthetic": true
       },
@@ -77,11 +80,66 @@
   "shop": {
     "name": "Young Family Repair (synthetic)",
     "policies": [
-      "Never quote a price or confirm a booking without owner approval.",
-      "Search shared context before solving a support issue.",
-      "Write every solved fix to shared memory with provenance.",
-      "Escalate safety, price, booking, and policy changes to the owner.",
-      "Refunds require owner approval before any refund is promised."
+      {
+        "action": "quote_or_book",
+        "authorization": {
+          "approval_required": true,
+          "required_role": "owner"
+        },
+        "policy_id": "price-booking-001",
+        "policy_type": "price_booking",
+        "status": "active",
+        "text": "Never quote a price or confirm a booking without owner approval.",
+        "version": 1
+      },
+      {
+        "action": "solve_issue",
+        "authorization": {
+          "approval_required": false,
+          "required_role": "support-agent"
+        },
+        "policy_id": "search-first-001",
+        "policy_type": "support_process",
+        "status": "active",
+        "text": "Search shared context before solving a support issue.",
+        "version": 1
+      },
+      {
+        "action": "write_fix",
+        "authorization": {
+          "approval_required": false,
+          "required_role": "support-agent"
+        },
+        "policy_id": "memory-provenance-001",
+        "policy_type": "memory",
+        "status": "active",
+        "text": "Write every solved fix to shared memory with provenance.",
+        "version": 1
+      },
+      {
+        "action": "escalate_consequential",
+        "authorization": {
+          "approval_required": true,
+          "required_role": "owner"
+        },
+        "policy_id": "escalation-001",
+        "policy_type": "escalation",
+        "status": "active",
+        "text": "Escalate safety, price, booking, and policy changes to the owner.",
+        "version": 1
+      },
+      {
+        "action": "issue_refund",
+        "authorization": {
+          "approval_required": true,
+          "required_role": "owner"
+        },
+        "policy_id": "refund-001",
+        "policy_type": "refund",
+        "status": "active",
+        "text": "Refunds require owner approval before any refund is promised.",
+        "version": 1
+      }
     ]
   },
   "synthetic": true

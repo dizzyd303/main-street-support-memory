@@ -55,6 +55,216 @@ class Trace:
     outcome: str
 
 
+class ContractError(ValueError):
+    """A typed contract or seed schema violation. Fail loud, never guess."""
+
+
+def _require_str(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ContractError(f"{field_name} must be a non-empty string")
+    return value
+
+
+@dataclass(frozen=True)
+class EvidenceSpan:
+    text: str
+    start: int | None = None
+    end: int | None = None
+
+    def __post_init__(self) -> None:
+        _require_str(self.text, "evidence.text")
+        if (self.start is None) != (self.end is None):
+            raise ContractError("evidence.start and evidence.end must be set together")
+        if self.start is not None and not (0 <= self.start < (self.end or 0)):
+            raise ContractError("evidence span must satisfy 0 <= start < end")
+
+
+@dataclass(frozen=True)
+class SafetyClassification:
+    classification: str  # hazard | safe | unknown
+    hazard_type: str
+    appliance: str | None
+    polarity: str  # affirmed | negated | unknown
+    evidence: tuple[EvidenceSpan, ...]
+    action: str  # escalate | proceed
+
+    def __post_init__(self) -> None:
+        if self.classification not in ("hazard", "safe", "unknown"):
+            raise ContractError(f"safety.classification invalid: {self.classification!r}")
+        _require_str(self.hazard_type, "safety.hazard_type")
+        if self.polarity not in ("affirmed", "negated", "unknown"):
+            raise ContractError(f"safety.polarity invalid: {self.polarity!r}")
+        if self.action not in ("escalate", "proceed"):
+            raise ContractError(f"safety.action invalid: {self.action!r}")
+        if self.classification in ("hazard", "unknown") and self.action != "escalate":
+            raise ContractError("hazard/unknown safety classification must escalate")
+        if self.classification == "safe" and self.action != "proceed":
+            raise ContractError("safe safety classification must proceed")
+
+
+@dataclass(frozen=True)
+class Intent:
+    kind: str  # safety | refund | price | booking | price_booking | support | unknown
+    operation: str
+    entities: dict[str, Any] = field(default_factory=dict)
+    requires_owner: bool = False
+
+    def __post_init__(self) -> None:
+        if self.kind not in ("safety", "refund", "price", "booking",
+                             "price_booking", "support", "unknown"):
+            raise ContractError(f"intent.kind invalid: {self.kind!r}")
+        _require_str(self.operation, "intent.operation")
+        if not isinstance(self.entities, dict):
+            raise ContractError("intent.entities must be an object")
+        if self.kind in ("safety", "refund", "price", "booking",
+                         "price_booking", "unknown") and not self.requires_owner:
+            raise ContractError(f"intent {self.kind} must require owner")
+
+
+@dataclass(frozen=True)
+class Issue:
+    issue_key: str
+    equipment: str
+    canonical_issue: str
+    fix: str
+    safety: str
+    symptom_groups: tuple[tuple[str, ...], ...]
+    required_symptom_groups: int
+    source_agent: str | None = None
+
+    def __post_init__(self) -> None:
+        _require_str(self.issue_key, "issue.issue_key")
+        if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", self.issue_key):
+            raise ContractError(f"issue.issue_key invalid: {self.issue_key!r}")
+        _require_str(self.equipment, "issue.equipment")
+        _require_str(self.canonical_issue, "issue.canonical_issue")
+        _require_str(self.fix, "issue.fix")
+        _require_str(self.safety, "issue.safety")
+        if not self.symptom_groups or any(not g or any(not str(x).strip() for x in g)
+                                           for g in self.symptom_groups):
+            raise ContractError("issue.symptom_groups must be non-empty groups of phrases")
+        if not isinstance(self.required_symptom_groups, int) or isinstance(
+                self.required_symptom_groups, bool) or not (
+                1 <= self.required_symptom_groups <= len(self.symptom_groups)):
+            raise ContractError("issue.required_symptom_groups out of range")
+
+
+@dataclass(frozen=True)
+class Authorization:
+    required_role: str
+    approval_required: bool
+
+    def __post_init__(self) -> None:
+        _require_str(self.required_role, "policy.authorization.required_role")
+        if not isinstance(self.approval_required, bool):
+            raise ContractError("policy.authorization.approval_required must be boolean")
+
+
+@dataclass(frozen=True)
+class Policy:
+    policy_id: str
+    policy_type: str
+    action: str
+    text: str
+    authorization: Authorization
+    status: str
+    version: int
+
+    def __post_init__(self) -> None:
+        for name in ("policy_id", "policy_type", "action", "text"):
+            _require_str(getattr(self, name), f"policy.{name}")
+        if not isinstance(self.authorization, Authorization):
+            raise ContractError("policy.authorization must be an Authorization")
+        if self.status not in ("active", "inactive", "draft"):
+            raise ContractError(f"policy.status invalid: {self.status!r}")
+        if not isinstance(self.version, int) or isinstance(self.version, bool) or self.version < 1:
+            raise ContractError("policy.version must be a positive integer")
+
+    @classmethod
+    def from_dict(cls, raw: Any, where: str = "policy") -> "Policy":
+        if not isinstance(raw, dict):
+            raise ContractError(f"{where} must be an object")
+        auth = raw.get("authorization")
+        if not isinstance(auth, dict):
+            raise ContractError(f"{where}.authorization must be an object")
+        try:
+            return cls(raw.get("policy_id"), raw.get("policy_type"), raw.get("action"),
+                       raw.get("text"),
+                       Authorization(auth.get("required_role"),
+                                     auth.get("approval_required")),
+                       raw.get("status"), raw.get("version"))
+        except ContractError as exc:
+            raise ContractError(f"{where}: {exc}") from exc
+
+
+@dataclass(frozen=True)
+class MemoryIdentity:
+    record_type: str
+    issue_key: str
+    source_agent: str
+    synthetic: bool
+
+    def __post_init__(self) -> None:
+        if self.record_type not in ("solved_fix", "prior_fix"):
+            raise ContractError(f"memory.record_type invalid: {self.record_type!r}")
+        _require_str(self.issue_key, "memory.issue_key")
+        _require_str(self.source_agent, "memory.source_agent")
+        if self.synthetic is not True:
+            raise ContractError("memory.synthetic must be true")
+
+
+# Declared decision rules over typed fields. Extraction (regex) fills the
+# contract at the edge; these tables, not raw text, decide the route.
+SAFETY_DECISION_RULES = (
+    {"classification": "hazard", "action": "escalate"},
+    {"classification": "unknown", "action": "escalate"},
+    {"classification": "safe", "action": "proceed"},
+)
+INTENT_DECISION_RULES = (
+    {"kind": "safety", "route": "owner_emergency", "requires_owner": True},
+    {"kind": "refund", "route": "policy_gate", "requires_owner": True},
+    {"kind": "price", "route": "owner_queue", "requires_owner": True},
+    {"kind": "booking", "route": "owner_queue", "requires_owner": True},
+    {"kind": "price_booking", "route": "owner_queue", "requires_owner": True},
+    {"kind": "unknown", "route": "owner_queue", "requires_owner": True},
+    {"kind": "support", "route": "support", "requires_owner": False},
+)
+POLICY_DECISION_RULES = (
+    {"policy_type": "refund", "status": "active", "approval_required": True,
+     "decision": "hold_for_owner"},
+    {"policy_type": "refund", "status": "active", "approval_required": False,
+     "decision": "hold_for_owner"},  # consequential money move; schema/text conflict fails safe
+)
+
+
+def safety_action(classification: SafetyClassification) -> str:
+    for rule in SAFETY_DECISION_RULES:
+        if rule["classification"] == classification.classification:
+            return rule["action"]
+    raise ContractError(f"no safety rule for {classification.classification!r}")
+
+
+def intent_route(intent: Intent) -> str:
+    for rule in INTENT_DECISION_RULES:
+        if rule["kind"] == intent.kind:
+            return rule["route"]
+    raise ContractError(f"no intent rule for {intent.kind!r}")
+
+
+def evaluate_policy(policy: Policy | None, intent: Intent) -> str:
+    """Structured policy decision. Retrieved prose is evidence only."""
+    if intent.kind != "refund":
+        return "not_applicable"
+    if policy is None or policy.status != "active" or policy.policy_type != "refund":
+        return "escalate_no_active_policy"
+    for rule in POLICY_DECISION_RULES:
+        if (rule["policy_type"] == policy.policy_type
+                and rule["status"] == policy.status
+                and rule["approval_required"] == policy.authorization.approval_required):
+            return rule["decision"]
+    return "escalate_no_active_policy"
+
+
 class ContextStore(Protocol):
     label: str
 
@@ -265,15 +475,94 @@ def _asks_price_or_booking(text: str) -> tuple[bool, bool]:
             any(re.search(p, lowered) for p in BOOKING_PATTERNS))
 
 
+# --- Contract extraction at the edge -------------------------------------
+# Regex lives here and in the pattern lists above: bounded lexical
+# extraction into typed contracts. Decision code below consumes
+# SafetyClassification / Intent / Policy, never raw customer text.
+
+_UNKNOWN_SAFETY = re.compile(
+    r"\b(?:is it safe|not sure (?:if )?(?:it'?s )?safe|unsafe|dangerous|"
+    r"hazard\w*|could (?:this|it) hurt|should i unplug)\b")
+_HAZARD_TYPES = (
+    ("gas", ("gas", "propane", "rotten egg", "sulfur", "sulphur", "carbon monoxide", "co alarm", "co detector")),
+    ("electrical", ("spark", "flash", "arc", "jolt", "shock", "zap", "outlet", "socket", "plug", "breaker", "electric")),
+    ("fire", ("smoke", "fire", "flame", "burn", "scorch", "overheat", "hot")),
+    ("water", ("flood", "wet", "water")),
+    ("symptom", ("dizzy", "lightheaded", "nausea", "nauseous", "headache", "fainted", "fainting")),
+)
+
+
+def classify_safety(text: str) -> SafetyClassification:
+    """Extract a typed safety classification from raw text (edge only)."""
+    appliance = _equipment(text)
+    hit = _safety_hit(text)
+    if hit:
+        lowered = text.lower()
+        start = lowered.find(hit.lower())
+        span = (EvidenceSpan(hit, start, start + len(hit)) if start >= 0
+                else EvidenceSpan(hit))
+        hazard_type = "other"
+        for name, needles in _HAZARD_TYPES:
+            if any(n in hit.lower() for n in needles):
+                hazard_type = name
+                break
+        result = SafetyClassification("hazard", hazard_type, appliance,
+                                      "affirmed", (span,), "escalate")
+    elif _UNKNOWN_SAFETY.search(text.lower()):
+        result = SafetyClassification(
+            "unknown", "unknown", appliance, "unknown",
+            (EvidenceSpan("safety uncertainty stated"),), "escalate")
+    else:
+        result = SafetyClassification("safe", "none", appliance, "negated",
+                                      (), "proceed")
+    if safety_action(result) != result.action:
+        raise ContractError("safety rule table disagrees with classification")
+    return result
+
+
+def parse_intent(text: str) -> Intent:
+    """Extract a typed intent from raw text (edge only)."""
+    lowered = text.lower().strip()
+    safety = classify_safety(text)
+    entities: dict[str, Any] = {"equipment": _equipment(text),
+                                "equipments": sorted(_equipments(text))}
+    day = re.search(r"\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|today)\b", lowered)
+    clock = re.search(r"\b(\d{1,2}(?::\d{2})?\s*(?:am|pm)|morning|afternoon|evening)\b", lowered)
+    if day:
+        entities["date"] = day.group(1)
+    if clock:
+        entities["time"] = clock.group(1)
+    if safety.classification in ("hazard", "unknown"):
+        intent = Intent("safety", "escalate", entities, True)
+    elif re.search(r"\brefunds?\b|money back", lowered):
+        intent = Intent("refund", "issue_refund", entities, True)
+    else:
+        asks_price, asks_booking = _asks_price_or_booking(text)
+        if asks_price and asks_booking:
+            intent = Intent("price_booking", "quote_and_book", entities, True)
+        elif asks_price:
+            intent = Intent("price", "quote", entities, True)
+        elif asks_booking:
+            intent = Intent("booking", "create", entities, True)
+        elif not lowered or not _terms(text):
+            intent = Intent("unknown", "clarify", entities, True)
+        else:
+            intent = Intent("support", "diagnose", entities, False)
+    intent_route(intent)  # rule table must cover every kind
+    return intent
+
+
 class LocalDevStore:
     """Offline test store. Explicit opt-in only. This is NOT MEKO."""
 
     label = "LOCAL DEV STORE (NOT MEKO)"
 
     def __init__(self, seed: dict[str, Any]) -> None:
+        validate_seed(seed)
         self.records: list[Record] = []
         for policy in seed["shop"]["policies"]:
-            self.records.append(Record(f"POLICY: {policy}", "synthetic-seed-policy"))
+            self.records.append(Record(f"POLICY: {policy['text']}", "synthetic-seed-policy",
+                                       metadata={"policy_id": policy["policy_id"]}))
         for fix in seed["prior_fixes"]:
             provenance = fix["provenance"]
             if isinstance(provenance, str):
@@ -282,7 +571,11 @@ class LocalDevStore:
             self.records.append(Record(
                 f"SOLVED FIX [{fix['issue_key']}]: {fix['issue']} -> {fix['fix']}",
                 "memory", metadata={"provenance": provenance,
-                                    "agent_id": fix["source_agent"]}))
+                                    "agent_id": fix["source_agent"],
+                                    "record_type": "solved_fix",
+                                    "issue_key": fix["issue_key"],
+                                    "source_agent": fix["source_agent"],
+                                    "synthetic": True}))
         self.conversations: list[dict[str, Any]] = []
 
     def search(self, query: str, agent_id: str) -> list[Record]:
@@ -296,8 +589,12 @@ class LocalDevStore:
 
     def add_memory(self, text: str, agent_id: str, provenance: dict[str, Any]) -> dict[str, Any]:
         memory_id = uuid.uuid4().hex[:12]
-        self.records.append(Record(text, "memory", metadata={
-            "provenance": provenance, "agent_id": agent_id, "id": memory_id}))
+        metadata: dict[str, Any] = {"provenance": provenance,
+                                    "agent_id": agent_id, "id": memory_id}
+        for key in ("record_type", "issue_key", "source_agent", "synthetic"):
+            if key in provenance:
+                metadata[key] = provenance[key]
+        self.records.append(Record(text, "memory", metadata=metadata))
         return {"stored": True, "store": self.label, "id": memory_id}
 
     def promote_memory(self, memory_id: str, agent_id: str) -> dict[str, Any]:
@@ -496,6 +793,27 @@ class MekoStore:
             return payload
         raise ContextStoreError(f"Malformed Meko {tool} result: unexpected shape {str(result)[:500]}")
 
+
+    @staticmethod
+    def _contract(payload: Any, operation: str,
+                  required: tuple[str, ...] = (),
+                  one_of: tuple[tuple[str, ...], ...] = ()) -> dict[str, Any]:
+        """Explicit Meko response contract. A missing required field is a
+        contract violation, never a value we manufacture locally."""
+        if not isinstance(payload, dict):
+            raise ContextStoreError(
+                f"Meko {operation} contract violation: expected object, "
+                f"got {type(payload).__name__}")
+        for name in required:
+            if payload.get(name) in (None, ""):
+                raise ContextStoreError(
+                    f"Meko {operation} contract violation: missing {name}")
+        for group in one_of:
+            if not any(payload.get(name) not in (None, "") for name in group):
+                raise ContextStoreError(
+                    f"Meko {operation} contract violation: missing one of {group}")
+        return payload
+
     def _args(self, arguments: dict[str, Any], datapack: bool = True) -> dict[str, Any]:
         # Passing datapack_id to conversation_create makes the conversation
         # unfindable for add_message (live behavior). Conversations omit it;
@@ -511,10 +829,10 @@ class MekoStore:
                 "agent_id": agent_id,
                 "session_id": f"main-street-{uuid.uuid4().hex[:12]}",
                 "title": "Main Street Call Support Memory demo (synthetic)"}, datapack=False))
-            payload = self._tool_payload(created, "conversation_create")
-            cid = payload.get("conversation_id") or payload.get("id") if isinstance(payload, dict) else None
-            if not cid:
-                raise ContextStoreError(f"Malformed Meko conversation_create result: no conversation_id in {str(payload)[:500]}")
+            payload = self._contract(
+                self._tool_payload(created, "conversation_create"),
+                "conversation_create", one_of=(("conversation_id", "id"),))
+            cid = payload.get("conversation_id") or payload.get("id")
             self._conversation_ids[agent_id] = str(cid)
         return self._conversation_ids[agent_id]
 
@@ -591,15 +909,25 @@ class MekoStore:
             "text": text, "agent_id": agent_id,
             "conversation_id": self._ensure_conversation(agent_id),
             "metadata": json.dumps(provenance)}))
-        payload = self._tool_payload(result, "memory_add")
-        return payload if isinstance(payload, dict) else {"result": payload}
+        payload = self._contract(self._tool_payload(result, "memory_add"),
+                                 "memory_add",
+                                 one_of=(("id", "memory_id", "results", "stored", "ok"),))
+        if "results" in payload:
+            results = payload["results"]
+            if not (isinstance(results, list) and results
+                    and isinstance(results[0], dict) and results[0].get("id")):
+                raise ContextStoreError(
+                    "Meko memory_add contract violation: results[0].id missing")
+        return payload
 
     def promote_memory(self, memory_id: str, agent_id: str) -> dict[str, Any]:
         # Promotion is one-way into the datapack shared knowledge layer.
         payload = self._tool_payload(self._call_tool("memory_promote", self._args({
             "conversation_id": self._ensure_conversation(agent_id),
             "memory_ids": [memory_id], "agent_id": agent_id})), "memory_promote")
-        return payload if isinstance(payload, dict) else {"result": payload}
+        return self._contract(payload, "memory_promote",
+                              one_of=(("promoted", "inserted_ids", "memory_ids",
+                                       "results", "ok"),))
 
     def add_conversation(self, agent_id: str, user_text: str, agent_text: str,
                          provenance: dict[str, Any], reasoning: str = "",
@@ -621,7 +949,9 @@ class MekoStore:
                     self.sleep(2 * attempt)
                     continue
                 raise
-            return payload if isinstance(payload, dict) else {"result": payload}
+            return self._contract(payload, "conversation_add_message",
+                                  one_of=(("ok", "stored", "id", "message_id",
+                                           "conversation_id"),))
         raise ContextStoreError("Meko conversation_add_message failed after retry")
 
     def upload_knowledge(self, filename: str, content: bytes, agent_id: str,
@@ -632,9 +962,10 @@ class MekoStore:
             "filename": filename, "size": len(content), "content_hash": digest,
             "content_head_base64": base64.b64encode(content[:3072]).decode(),
             "conversation_id": self._ensure_conversation(agent_id)}))
-        payload = self._tool_payload(result, "knowledgebase_upload_document")
-        if not isinstance(payload, dict):
-            raise ContextStoreError(f"Malformed knowledge upload result: {str(payload)[:500]}")
+        payload = self._contract(
+            self._tool_payload(result, "knowledgebase_upload_document"),
+            "knowledgebase_upload_document",
+            one_of=(("already_uploaded", "upload_url", "presigned_url", "url"),))
         if payload.get("already_uploaded"):
             return {"already_uploaded": True, "content_hash": digest, "state": "completed", "store": self.label}
         url = payload.get("upload_url") or payload.get("presigned_url") or payload.get("url")
@@ -665,7 +996,9 @@ class MekoStore:
                 "document_key": key,
                 "conversation_id": self._ensure_conversation(agent_id)})),
                 "knowledgebase_document_status")
-            state = st.get("state") if isinstance(st, dict) else None
+            st = self._contract(st, "knowledgebase_document_status",
+                                required=("state",))
+            state = st.get("state")
             if state == "completed":
                 return {"already_uploaded": False, "content_hash": digest, "state": state, "store": self.label}
             if state in ("failed", "abandoned", "oversized"):
@@ -681,8 +1014,8 @@ class MekoStore:
         if not isinstance(packs, list):
             raise ContextStoreError(f"Malformed datapack_list result: {str(packs)[:500]}")
         for pack in packs:
-            if not isinstance(pack, dict):
-                continue
+            pack = self._contract(pack, "datapack_list item",
+                                  one_of=(("datapack_id", "id"),))
             pid = pack.get("datapack_id") or pack.get("id")
             name = pack.get("datapack_name") or pack.get("name")
             if self.datapack and self.datapack in (pid, name):
@@ -743,20 +1076,27 @@ class MekoStore:
             "filename": filename, "content_base64": base64.b64encode(content).decode(),
             "content_type": content_type, "agent_id": agent_id,
             "conversation_id": self._ensure_conversation(agent_id)})), "artifact_put")
-        if not isinstance(payload, dict):
-            raise ContextStoreError(f"Malformed artifact_put result: {str(payload)[:500]}")
-        digest = payload.get("content_hash") or payload.get("hash") or hashlib.sha256(content).hexdigest()
-        if digest != hashlib.sha256(content).hexdigest():
+        local_hash = hashlib.sha256(content).hexdigest()
+        try:
+            payload = self._contract(payload, "artifact_put",
+                                     one_of=(("content_hash", "hash"),))
+        except ContextStoreError as exc:
+            raise ContextStoreError(
+                f"{exc}; local_content_hash={local_hash} (local only, "
+                "not a server hash)") from exc
+        digest = payload.get("content_hash") or payload.get("hash")
+        if digest != local_hash:
             raise ContextStoreError("artifact_put returned a hash that does not match the content")
-        return {"content_hash": digest, "store": self.label}
+        return {"content_hash": digest, "store": self.label,
+                "local_content_hash": local_hash}
 
     def get_artifact(self, content_hash: str, agent_id: str) -> bytes:
         payload = self._tool_payload(self._call_tool("artifact_get", self._args({
             "content_hash": content_hash, "agent_id": agent_id,
             "conversation_id": self._ensure_conversation(agent_id)})), "artifact_get")
-        encoded = payload.get("content_base64") if isinstance(payload, dict) else None
-        if not encoded:
-            raise ContextStoreError(f"artifact_get returned no inline content_base64: {str(payload)[:500]}")
+        payload = self._contract(payload, "artifact_get",
+                                 required=("content_base64",))
+        encoded = payload.get("content_base64")
         try:
             data = base64.b64decode(encoded, validate=True)
         except Exception as exc:
@@ -766,8 +1106,87 @@ class MekoStore:
         return data
 
 
+def _issue_from_entry(entry: Any, where: str) -> Issue:
+    if not isinstance(entry, dict):
+        raise ContractError(f"{where} must be an object")
+    groups = entry.get("symptom_groups")
+    if groups is None and isinstance(entry.get("symptom_terms"), list):
+        groups = [[s] for s in entry["symptom_terms"]]
+    if not isinstance(groups, list):
+        raise ContractError(f"{where}.symptom_groups must be a list")
+    try:
+        return Issue(
+            issue_key=entry.get("issue_key"), equipment=entry.get("equipment"),
+            canonical_issue=entry.get("canonical_issue") or entry.get("issue"),
+            fix=entry.get("fix"), safety=entry.get("safety"),
+            symptom_groups=tuple(tuple(g) if isinstance(g, list) else (g,)
+                                 for g in groups),
+            required_symptom_groups=entry.get("required_symptom_groups", 2),
+            source_agent=entry.get("source_agent"))
+    except ContractError as exc:
+        raise ContractError(f"{where}: {exc}") from exc
+
+
+def validate_seed(seed: Any) -> dict[str, Any]:
+    """Validate the whole seed contract at startup. Invalid seed fails
+    loud with the field name; no silent defaults for required fields."""
+    if not isinstance(seed, dict):
+        raise ContractError("seed must be an object")
+    if seed.get("synthetic") is not True:
+        raise ContractError("seed.synthetic must be true")
+    _require_str(seed.get("notice"), "seed.notice")
+    customers = seed.get("customers")
+    if not isinstance(customers, list) or not customers:
+        raise ContractError("seed.customers must be a non-empty list")
+    seen_ids = set()
+    for i, customer in enumerate(customers):
+        where = f"seed.customers[{i}]"
+        if not isinstance(customer, dict):
+            raise ContractError(f"{where} must be an object")
+        for name in ("id", "label", "equipment"):
+            _require_str(customer.get(name), f"{where}.{name}")
+        if customer["id"] in seen_ids:
+            raise ContractError(f"{where}.id duplicate: {customer['id']!r}")
+        seen_ids.add(customer["id"])
+    shop = seed.get("shop")
+    if not isinstance(shop, dict):
+        raise ContractError("seed.shop must be an object")
+    _require_str(shop.get("name"), "seed.shop.name")
+    policies = shop.get("policies")
+    if not isinstance(policies, list) or not policies:
+        raise ContractError("seed.shop.policies must be a non-empty list")
+    policy_ids = set()
+    for i, raw in enumerate(policies):
+        policy = Policy.from_dict(raw, f"seed.shop.policies[{i}]")
+        if policy.policy_id in policy_ids:
+            raise ContractError(f"seed.shop.policies[{i}].policy_id duplicate")
+        policy_ids.add(policy.policy_id)
+    for section in ("playbook", "prior_fixes"):
+        entries = seed.get(section)
+        if not isinstance(entries, list) or not entries:
+            raise ContractError(f"seed.{section} must be a non-empty list")
+        for i, entry in enumerate(entries):
+            issue = _issue_from_entry(entry, f"seed.{section}[{i}]")
+            if issue.equipment not in EQUIPMENT:
+                raise ContractError(
+                    f"seed.{section}[{i}].equipment unknown: {issue.equipment!r}")
+            if section == "prior_fixes":
+                _require_str(entry.get("source_agent"),
+                             f"seed.prior_fixes[{i}].source_agent")
+                prov = entry.get("provenance")
+                if not isinstance(prov, dict):
+                    raise ContractError(f"seed.prior_fixes[{i}].provenance must be an object")
+                if prov.get("issue_key") != issue.issue_key:
+                    raise ContractError(f"seed.prior_fixes[{i}].provenance.issue_key mismatch")
+                if prov.get("source_agent") != entry.get("source_agent"):
+                    raise ContractError(f"seed.prior_fixes[{i}].provenance.source_agent mismatch")
+                if prov.get("synthetic") is not True:
+                    raise ContractError(f"seed.prior_fixes[{i}].provenance.synthetic must be true")
+    return seed
+
+
 def load_seed() -> dict[str, Any]:
-    return json.loads((APP_DIR / "seed.json").read_text())
+    return validate_seed(json.loads((APP_DIR / "seed.json").read_text()))
 
 
 class Shop:
@@ -775,7 +1194,16 @@ class Shop:
 
     def __init__(self, store: ContextStore, seed: dict[str, Any] | None = None) -> None:
         self.store = store
-        self.seed = seed or load_seed()
+        self.seed = validate_seed(seed) if seed is not None else load_seed()
+        self.issues: dict[str, Issue] = {}
+        for section in ("playbook", "prior_fixes"):
+            for i, entry in enumerate(self.seed[section]):
+                issue = _issue_from_entry(entry, f"seed.{section}[{i}]")
+                self.issues[issue.issue_key] = issue
+        self.policies: dict[str, Policy] = {
+            policy.policy_type: policy for policy in (
+                Policy.from_dict(raw, f"seed.shop.policies[{i}]")
+                for i, raw in enumerate(self.seed["shop"]["policies"]))}
         self.traces: list[Trace] = []
         self.pending_owner: list[dict[str, Any]] = []
 
@@ -795,7 +1223,8 @@ class Shop:
         return item
 
     def _safety_escalation(self, agent: str, customer_id: str, message: str,
-                           hit: str) -> dict[str, Any]:
+                           safety: SafetyClassification) -> dict[str, Any]:
+        hit = safety.evidence[0].text if safety.evidence else safety.hazard_type
         reply = (f"Safety first: this mentions {hit}. Do not use the appliance. "
                  "If there is gas, fire, or smoke, leave the area and call emergency "
                  "services or your gas utility from outside. I have escalated this to "
@@ -804,8 +1233,10 @@ class Shop:
         self.store.add_conversation(
             agent, message, reply,
             {"customer_id": customer_id, "synthetic": True, "safety_hit": hit,
+             "safety_classification": asdict(safety),
              "pending_owner_id": item["id"]},
-            reasoning=f"Safety term {hit!r} matched before any reuse or playbook lookup.",
+            reasoning=f"Safety classification {safety.classification}/{safety.hazard_type} "
+                      "decided by rule table before any reuse or playbook lookup.",
             plan=["stop appliance guidance", "give emergency guidance",
                   "escalate to owner queue"])
         trace = self._trace(agent, f"safety escalation: {hit}", [message],
@@ -815,6 +1246,7 @@ class Shop:
                 "trace_id": trace.trace_id, "outcome": trace.outcome,
                 "safety_escalated": True, "pending_owner_id": item["id"],
                 "reused_prior_fix": False, "intake_skipped": False,
+                "safety_classification": asdict(safety),
                 "authority": "owner/emergency; no agent fix allowed"}
 
     def _clarification(self, agent: str, customer_id: str, message: str,
@@ -837,9 +1269,9 @@ class Shop:
 
     def receptionist_repeat_lookup(self, customer_id: str, message: str) -> dict[str, Any]:
         """Cross-agent handoff: receptionist reads a fix support wrote."""
-        hit = _safety_hit(message)
-        if hit:
-            return self._safety_escalation("receptionist-agent", customer_id, message, hit)
+        safety = classify_safety(message)
+        if safety_action(safety) == "escalate":
+            return self._safety_escalation("receptionist-agent", customer_id, message, safety)
         hits = self.store.search(message, "receptionist-agent")
         trusted = [x for x in (self._trusted_fix(h, message) for h in hits) if x]
         if not trusted:
@@ -867,54 +1299,68 @@ class Shop:
                 "authority": "receptionist read of provenance-checked memory"}
 
     def policy_decision(self, customer_id: str, request: str) -> dict[str, Any]:
-        """Knowledge base gates a real decision, driven by request text."""
-        if not re.search(r"\brefunds?\b|money back", request.lower()):
+        """Structured Policy schema gates the refund decision.
+
+        Knowledge-base hits are supporting evidence only; retrieved prose
+        (including negated prose) never determines authorization.
+        """
+        intent = parse_intent(request)
+        if intent.kind != "refund":
             return {"agent": "support-agent", "knowledge_gated": False,
                     "reply": "That request does not ask for a refund, so no refund policy applies.",
                     "evidence": [], "pending_owner_id": None,
+                    "intent": asdict(intent),
                     "authority": "no refund policy triggered"}
         hits = self.store.search_knowledge(request + " refund owner approval policy", "support-agent")
         evidence = [h.text for h in hits[:3]]
-        requires_owner = any("refund" in e.lower() and "owner" in e.lower() for e in evidence)
+        policy = self.policies.get("refund")
+        decision = evaluate_policy(policy, intent)
         item = self._pending("policy", request, customer_id, request, "support-agent")
-        if not requires_owner:
-            trace = self._trace("support-agent", "refund policy not found in knowledge",
-                                evidence, "no policy, no promise", "escalate",
-                                "pending owner; knowledge lookup found no refund rule")
+        if decision != "hold_for_owner":
+            trace = self._trace("support-agent", "no active structured refund policy",
+                                evidence, "no active policy contract, no promise", "escalate",
+                                "pending owner; structured policy absent or inactive")
             return {"agent": "support-agent", "knowledge_gated": False,
-                    "reply": "I cannot find a refund rule in shop knowledge, so I will not promise one. Escalated to the owner.",
+                    "reply": "I cannot find an active refund policy, so I will not promise one. Escalated to the owner.",
                     "evidence": evidence, "pending_owner_id": item["id"],
+                    "intent": asdict(intent), "policy_decision": decision,
                     "trace_id": trace.trace_id, "authority": "owner decides absent policy"}
-        trace = self._trace("support-agent", "refund request held by knowledge policy",
-                            evidence, "knowledge policy: refunds require owner approval",
-                            "hold refund", "blocked pending owner per knowledge base")
+        trace = self._trace("support-agent", "refund request held by structured policy",
+                            evidence, f"policy {policy.policy_id} v{policy.version}: owner approval required",
+                            "hold refund", "blocked pending owner per policy contract")
         self.store.add_conversation("support-agent", request,
-            "Shop policy in our knowledge base requires owner approval for refunds, so I have queued it.",
-            {"customer_id": customer_id, "synthetic": True, "pending_owner_id": item["id"]},
-            reasoning="Knowledge lookup returned refund owner-approval rule; gating on it.",
-            plan=["search knowledge base", "apply refund policy", "queue for owner"])
+            "Shop policy requires owner approval for refunds, so I have queued it.",
+            {"customer_id": customer_id, "synthetic": True, "pending_owner_id": item["id"],
+             "policy_id": policy.policy_id},
+            reasoning="Structured refund policy evaluated; knowledge hits are evidence only.",
+            plan=["parse refund intent", "evaluate policy contract", "queue for owner"])
         return {"agent": "support-agent", "knowledge_gated": True,
                 "reply": "Shop policy requires owner approval for refunds, so I have queued your request for the owner. No refund promised yet.",
                 "evidence": evidence, "pending_owner_id": item["id"],
+                "intent": asdict(intent), "policy_id": policy.policy_id,
+                "policy_decision": decision,
                 "trace_id": trace.trace_id,
-                "authority": "knowledge policy: owner approves refunds"}
+                "authority": "structured policy: owner approves refunds"}
 
     # Receptionist: capture only, never invents price or booking.
     def receptionist_intake(self, customer_id: str, message: str) -> dict[str, Any]:
-        hit = _safety_hit(message)
-        if hit:
-            return self._safety_escalation("receptionist-agent", customer_id, message, hit)
+        safety = classify_safety(message)
+        if safety_action(safety) == "escalate":
+            return self._safety_escalation("receptionist-agent", customer_id, message, safety)
         mixed = _equipments(message)
         if len(mixed) > 1:
             return self._clarification("receptionist-agent", customer_id, message, mixed)
-        asks_price, asks_booking = _asks_price_or_booking(message)
-        if not asks_price and not asks_booking:
+        intent = parse_intent(message)
+        route = intent_route(intent)
+        asks_price = intent.kind in ("price", "price_booking", "refund")
+        asks_booking = intent.kind in ("booking", "price_booking")
+        if route == "support":
             handoff = self.receptionist_repeat_lookup(customer_id, message)
             if handoff.get("handoff"):
                 return handoff
         evidence = [r.text for r in self.store.search(message, "receptionist-agent")[:3]]
         pending_id = None
-        if asks_price or asks_booking:
+        if route == "owner_queue" or route == "policy_gate":
             reply = ("I cannot quote a price or confirm a booking. I have captured your "
                      "request and the owner will approve any price or appointment before "
                      "we commit to it.")
@@ -931,7 +1377,7 @@ class Shop:
             "receptionist-agent", message, reply,
             {"customer_id": customer_id, "synthetic": True,
              "pending_owner_id": pending_id},
-            reasoning=f"Price ask {asks_price}, booking ask {asks_booking}; receptionist captures only.",
+            reasoning=f"Intent {intent.kind}/{intent.operation} routed {route} by rule table; receptionist captures only.",
             plan=["search shared context", "capture intake",
                   "route consequential asks to owner queue"])
         trace = self._trace("receptionist-agent", proposal, evidence,
@@ -939,29 +1385,26 @@ class Shop:
                             "record intake", outcome)
         return {"agent": "receptionist-agent", "reply": reply, "evidence": evidence,
                 "trace_id": trace.trace_id, "outcome": outcome,
-                "pending_owner_id": pending_id,
+                "pending_owner_id": pending_id, "intent": asdict(intent),
                 "authority": "receptionist capture only; owner approves price/booking/policy"}
 
-    def _canonical_entry(self, issue_key: str) -> dict[str, Any] | None:
-        for entry in list(self.seed.get("playbook", [])) + list(self.seed.get("prior_fixes", [])):
-            if entry.get("issue_key") == issue_key:
-                return entry
-        return None
+    def _canonical_entry(self, issue_key: str) -> Issue | None:
+        return self.issues.get(issue_key)
 
     @staticmethod
-    def _symptom_match(entry: dict[str, Any], issue: str) -> list[str]:
+    def _symptom_match(entry: Issue, issue: str) -> list[str]:
         """One symptom gate shared by reuse and playbook matching.
 
         Returns matched symptom groups. Reuse and first-solve must agree,
         or a paraphrase gets solved twice and duplicate memory written.
         """
         lowered = issue.lower()
-        if entry.get("issue_key") != "dryer-no-heat" and re.search(
+        if entry.issue_key != "dryer-no-heat" and re.search(
                 r"\b(?:no|not|never|without)\s+(?:\w+\s+){0,2}?(?:water|noise|hum\w*|standing)\b",
                 lowered):
             return []
         terms = _terms(issue)
-        groups = entry.get("symptom_groups") or [[s] for s in entry.get("symptom_terms", [])]
+        groups = entry.symptom_groups
         matched = []
         for group in groups:
             for phrase in group:
@@ -972,62 +1415,77 @@ class Shop:
                 phrase_terms = _terms(phrase)
                 if phrase_terms and phrase_terms <= terms:
                     matched.append(phrase); break
-        required = entry.get("required_symptom_groups", 2)
+        required = entry.required_symptom_groups
         return matched if len(matched) >= required else []
 
-    def _trusted_fix(self, record: Record, issue: str) -> dict[str, Any] | None:
-        """Reuse gate: memory only, writer-bound provenance, symptom gate.
+    @staticmethod
+    def _parse_provenance(raw: Any) -> dict[str, Any] | None:
+        """Canonical provenance is a JSON object. Legacy read path only:
+        live Meko returned provenance as a Python-literal string repr, so
+        a capped ast.literal_eval fallback reads old records. New writes
+        always carry canonical JSON identity fields."""
+        if isinstance(raw, str):
+            if len(raw) > 8192:
+                return None
+            try:
+                raw = json.loads(raw)
+            except (json.JSONDecodeError, RecursionError, MemoryError):
+                try:
+                    raw = ast.literal_eval(raw)
+                except (ValueError, SyntaxError, RecursionError, MemoryError):
+                    return None
+        return raw if isinstance(raw, dict) else None
 
-        Stored text is never echoed. The fix rendered to the customer
-        comes from the seed playbook/prior-fix catalog by issue_key, so
-        forged stored text cannot reach a customer.
+    def _trusted_fix(self, record: Record, issue: str) -> dict[str, Any] | None:
+        """Reuse gate: structured memory identity, writer-bound provenance,
+        symptom gate. Human-readable text is presentation only and never
+        supplies identity; the rendered fix comes from the Issue catalog.
         """
         if record.source != "memory":
             return None
-        match = re.match(r"(?:SOLVED FIX|PRIOR FIX) \[([a-z0-9-]+)\]:", record.text)
-        if not match:
-            return None
-        issue_key = match.group(1)
-        entry = self._canonical_entry(issue_key)
-        if entry is None:
-            return None
         meta = record.metadata if isinstance(record.metadata, dict) else {}
-        raw = meta.get("provenance") or meta.get("metadata")
-        if isinstance(raw, str):
-            try:
-                raw = json.loads(raw)
-            except json.JSONDecodeError:
-                if len(raw) > 8192:
-                    raw = None
-                else:
-                    try:
-                        raw = ast.literal_eval(raw)
-                    except (ValueError, SyntaxError, RecursionError, MemoryError):
-                        raw = None
-        if not isinstance(raw, dict):
+        provenance = self._parse_provenance(meta.get("provenance") or meta.get("metadata"))
+        if provenance is None:
             return None
-        provenance = raw
-        writer = meta.get("agent_id")
-        if writer not in ("support-agent", "owner-agent"):
+        # Identity from structured metadata first, then canonical
+        # provenance fields. record_type defaults only for pre-contract
+        # records whose provenance already carries the full identity.
+        try:
+            identity = MemoryIdentity(
+                record_type=(meta.get("record_type")
+                             or provenance.get("record_type") or "solved_fix"),
+                issue_key=meta.get("issue_key") or provenance.get("issue_key"),
+                source_agent=(meta.get("source_agent")
+                              or provenance.get("source_agent")),
+                synthetic=(meta.get("synthetic")
+                           if "synthetic" in meta else provenance.get("synthetic")))
+        except ContractError:
             return None
-        if writer != provenance.get("source_agent"):
+        if provenance.get("issue_key") not in (None, identity.issue_key):
             return None
-        if provenance.get("issue_key") != issue_key:
+        if provenance.get("source_agent") not in (None, identity.source_agent):
             return None
         if provenance.get("synthetic") is not True:
             return None
+        entry = self._canonical_entry(identity.issue_key)
+        if entry is None:
+            return None
+        writer = meta.get("agent_id")
+        if writer not in ("support-agent", "owner-agent"):
+            return None
+        if writer != identity.source_agent:
+            return None
         issue_equipment = _equipment(issue)
-        fix_equipment = issue_key.split("-")[0]
-        if issue_equipment is None or fix_equipment != issue_equipment:
+        if issue_equipment is None or entry.equipment != issue_equipment:
             return None
         matched = self._symptom_match(entry, issue)
         if not matched:
             return None
-        canonical_issue = entry.get("canonical_issue") or entry.get("issue") or issue_key
-        canonical_text = (f"SOLVED FIX [{issue_key}]: {canonical_issue} -> {entry['fix']} "
-                          f"Safety: {entry.get('safety', 'Follow standard safety practice.')}")
-        return {"issue_key": issue_key, "equipment": issue_equipment,
-                "source_agent": provenance["source_agent"],
+        canonical_text = (f"SOLVED FIX [{identity.issue_key}]: {entry.canonical_issue} "
+                          f"-> {entry.fix} Safety: {entry.safety}")
+        return {"issue_key": identity.issue_key, "equipment": issue_equipment,
+                "source_agent": identity.source_agent,
+                "record_type": identity.record_type,
                 "overlap": sorted(matched), "canonical_text": canonical_text}
 
     def _reuse_result(self, best: dict[str, Any], customer_id: str, issue: str,
@@ -1055,12 +1513,25 @@ class Shop:
 
     # Support: search before solving, write governed memory.
     def support_solve(self, customer_id: str, issue: str) -> dict[str, Any]:
-        hit = _safety_hit(issue)
-        if hit:
-            return self._safety_escalation("support-agent", customer_id, issue, hit)
+        safety = classify_safety(issue)
+        if safety_action(safety) == "escalate":
+            return self._safety_escalation("support-agent", customer_id, issue, safety)
         mixed = _equipments(issue)
         if len(mixed) > 1:
             return self._clarification("support-agent", customer_id, issue, mixed)
+        intent = parse_intent(issue)
+        if intent_route(intent) == "owner_queue" and intent.kind == "unknown":
+            item = self._pending("unknown_intent", issue, customer_id, issue,
+                                 "support-agent")
+            trace = self._trace("support-agent", "unknown intent escalated",
+                                [issue], "unknown intent fails toward owner",
+                                "escalate", "pending owner")
+            return {"agent": "support-agent",
+                    "reply": "I cannot classify that request safely, so I have escalated it to the owner.",
+                    "reused_prior_fix": False, "intake_skipped": False,
+                    "evidence": [issue], "pending_owner_id": item["id"],
+                    "intent": asdict(intent), "trace_id": trace.trace_id,
+                    "authority": "owner decides unknown intent"}
         hits = self.store.search(issue, "support-agent")
         trusted = [t for t in (self._trusted_fix(h, issue) for h in hits) if t]
         if trusted:
@@ -1080,7 +1551,7 @@ class Shop:
             # Never solve twice: a trusted fix for this issue_key already
             # in memory wins over a fresh playbook solve, so no duplicate
             # memory is ever written for the same issue.
-            canonical = play.get("canonical_issue") or play["issue_key"]
+            canonical = play.canonical_issue
             existing = [x for x in (self._trusted_fix(h, canonical) for h in hits) if x]
             if existing:
                 best = existing[0]
@@ -1112,17 +1583,18 @@ class Shop:
                     "trace_id": trace.trace_id}
         # Canonical playbook text only: raw customer wording never enters
         # trusted memory, so appended instructions cannot be replayed.
-        canonical = play.get("canonical_issue") or play["issue_key"]
-        fix_text = (f"SOLVED FIX [{play['issue_key']}]: {canonical} -> {play['fix']} "
-                    f"Safety: {play['safety']}")
+        canonical = play.canonical_issue
+        fix_text = (f"SOLVED FIX [{play.issue_key}]: {canonical} -> {play.fix} "
+                    f"Safety: {play.safety}")
         provenance = {"synthetic": True, "source_agent": "support-agent",
-                      "customer_id": customer_id, "issue_key": play["issue_key"],
+                      "customer_id": customer_id, "issue_key": play.issue_key,
+                      "record_type": "solved_fix",
                       "evidence_searched_first": [h.text for h in hits[:3]]}
         self.store.add_memory(fix_text, "support-agent", provenance)
-        reply = f"Solved and saved to shared memory so the next agent does not solve it twice: {play['fix']}"
+        reply = f"Solved and saved to shared memory so the next agent does not solve it twice: {play.fix}"
         self.store.add_conversation(
             "support-agent", issue, reply, provenance,
-            reasoning=f"No trusted prior fix; playbook {play['issue_key']} matched. "
+            reasoning=f"No trusted prior fix; playbook {play.issue_key} matched. "
                       "Writing governed memory with provenance.",
             plan=["search shared context first", "apply playbook fix",
                   "write SOLVED FIX memory with provenance"])
@@ -1132,7 +1604,7 @@ class Shop:
                             "write SOLVED FIX memory with provenance", "solved once, reusable")
         return {"agent": "support-agent", "reply": reply, "reused_prior_fix": False,
                 "intake_skipped": False, "evidence": [h.text for h in hits[:3]],
-                "provenance": {"source": "playbook", "issue_key": play["issue_key"],
+                "provenance": {"source": "playbook", "issue_key": play.issue_key,
                                "source_agent": "support-agent"},
                 "authority": "support non-consequential solve; owner gate holds price/booking/policy",
                 "trace_id": trace.trace_id}
@@ -1169,10 +1641,11 @@ class Shop:
         return {"content_hash": put["content_hash"], "bytes": len(content),
                 "round_trip_verified": True, "store": self.store.label}
 
-    def _match_playbook(self, issue: str) -> dict[str, Any] | None:
+    def _match_playbook(self, issue: str) -> Issue | None:
         equipment = _equipment(issue)
-        for play in self.seed["playbook"]:
-            if equipment != play["issue_key"].split("-")[0]:
+        for entry in self.seed["playbook"]:
+            play = self.issues[entry["issue_key"]]
+            if equipment != play.equipment:
                 continue
             if self._symptom_match(play, issue):
                 return play

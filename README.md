@@ -32,8 +32,9 @@ negations ("not a gas problem") do not escalate by themselves. Owner
 acknowledgement of a safety item records the escalation; it never
 approves or promotes a safety fix.
 
-Reuse is provenance-checked: only a `SOLVED FIX` from the memory bucket,
-with matching issue key, synthetic provenance, and a record writer
+Reuse is provenance-checked: only a solved-fix record from the memory
+bucket, identified by structured metadata (not its text), with matching
+issue key, synthetic provenance, and a record writer
 (`agent_id`) that matches the claimed source agent, for the same
 equipment, can be reused. Trusted memory stores canonical playbook text
 only, never raw customer wording, so appended customer instructions are
@@ -44,9 +45,11 @@ fixes render from the seed catalog by issue key, never from stored
 text, and reuse requires the catalog symptom terms with negated
 symptoms refused.
 
-No LLM is wired. Decisions are mechanical rules so memory, provenance,
-traces, and authority can be proven without model cost. A model layer can
-sit on the same store later.
+No LLM is wired. This is Phase 1: deterministic orchestration and
+governance. Decisions are mechanical rules so memory, provenance,
+traces, and authority can be proven without model cost. Phase 2 puts an
+LLM in as the natural-language interface only; every price, fix, and
+booking it proposes still passes this same contract harness.
 
 ## Governance boundary
 
@@ -138,11 +141,40 @@ local-dev web UI (`--local-dev serve`, synthetic shop, NOT MEKO):
 
 ## Architecture
 
-- `main_street.py`: agents, traces, owner gate, `ContextStore` interface,
-  `LocalDevStore` (explicit `--local-dev` only), `MekoStore` (live MCP).
-- `seed.json`: synthetic shop policies, customers, prior fix, playbook.
+Contract layer first, regex at the edge only:
+
+- Typed schemas (dataclasses, validated fail-loud): `Issue`, `Intent`
+  (safety/refund/price/booking/support/unknown, operation, entities,
+  requires-owner), `SafetyClassification` (hazard type, appliance,
+  polarity, evidence span, action), `Policy` (policy ID, type, action,
+  authorization, status, version), and `MemoryIdentity`.
+- Regex extracts candidate fields from raw customer text into those
+  contracts. Decision code consumes the contract plus declared rule
+  tables (`SAFETY_DECISION_RULES`, `INTENT_DECISION_RULES`,
+  `POLICY_DECISION_RULES`), never raw text. Unknown safety or intent
+  fails toward owner escalation.
+- Refund authorization comes from the structured `Policy` in
+  `seed.json`. Knowledge-base hits are supporting evidence only;
+  retrieved prose, including negated prose, cannot flip the decision.
+- Memory identity comes from structured metadata (`record_type`,
+  `issue_key`, `source_agent`, synthetic provenance). Human-readable
+  text is presentation only. Canonical provenance is JSON; a capped
+  Python-literal read path remains only because live Meko returned
+  provenance as a string repr, and new writes carry canonical fields.
+- `seed.json` is schema-validated at startup (customers, equipment,
+  playbook, symptom groups, prior fixes, policies); an invalid field
+  fails loud by name. Meko responses are checked against explicit
+  per-operation contracts; a missing required field is a contract
+  violation, and a locally computed hash is never presented as a
+  server hash.
+- `main_street.py`: contract layer, agents, traces, owner gate,
+  `ContextStore` interface, `LocalDevStore` (explicit `--local-dev`
+  only), `MekoStore` (live MCP). The `ContextStore` protocol is the
+  vendor boundary: local and Meko stores are interchangeable.
 - `synthetic-shop-knowledge.md`: synthetic policies/playbook document
   uploaded to the knowledge base.
 - `tests/test_main_street.py`: reuse, paraphrase, safety, poisoning
   refusal, owner queue path, price/booking patterns, search integrity,
-  Meko tool shapes with fake transport, knowledge and artifact flows.
+  Meko tool shapes with fake transport, knowledge and artifact flows,
+  and contract-layer tests (schema validation, negated policy prose,
+  metadata identity, Meko contract violations).
