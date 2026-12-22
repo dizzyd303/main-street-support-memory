@@ -126,17 +126,10 @@ Free-tier caution: official Meko pages conflict on free limits and free
 allowances do not renew. Treat every live search and write as metered.
 Do not loop the live demo.
 
-## Five-minute demo script
+## Demo evidence
 
-| Time | Show | Judge takeaway |
-|---|---|---|
-| 0:00 | Three agents, one context | Roles and authority |
-| 0:30 | Customer A washer issue, receptionist intake | Capture only, no invented price |
-| 1:15 | Support searches, solves, writes memory | Experience becomes reusable |
-| 2:00 | Customer B, same issue in different words; receptionist reads support's fix | Cross-agent handoff, already known, provenance shown |
-| 2:45 | Dryer gas and smoke look-alike | Safety escalates, no fix offered |
-| 3:30 | Price and booking ask held, owner approves | Human authority over commitments |
-| 4:15 | Decision traces artifact, hash verified | Evidence of what happened and why |
+Screenshots of the web UI demo run, trace output, and decision detail
+are the visual proof for judges. No live video demo.
 
 ## Architecture
 
