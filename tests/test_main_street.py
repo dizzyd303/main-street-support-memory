@@ -799,3 +799,56 @@ class PrecisionReviewTest(unittest.TestCase):
         for msg in danger:
             result = self.shop().support_solve("synthetic-customer-a", msg)
             self.assertTrue(result.get("safety_escalated"), msg)
+
+
+class SafetyPrecisionRound2Test(unittest.TestCase):
+    """Pre-existing precision items: utility bills, negated odor/smell,
+    ruled-out attribution must not escalate; oven/stove symptoms and
+    fainting near an appliance must. Exact phrases plus variants."""
+
+    def shop(self):
+        return Shop(LocalDevStore(load_seed()))
+
+    def test_benign_no_escalation(self):
+        safe = [
+            # Exact review phrases.
+            "the gas bill is high",
+            "my electric bill doubled",
+            "the propane grill is out of fuel",
+            "No gas odor",
+            "It doesn't smell like gas",
+            "I never have sparks from my dryer",
+            "headache from work, not the furnace",
+            # Near variants.
+            "The propane bill went up this month",
+            "No odor of gas in the kitchen",
+            "The dryer never sparked, it just will not heat",
+        ]
+        for msg in safe:
+            result = self.shop().support_solve("synthetic-customer-a", msg)
+            self.assertFalse(result.get("safety_escalated"), msg)
+
+    def test_symptom_hazards_escalate(self):
+        danger = [
+            # Exact review phrases.
+            "gas oven makes me dizzy",
+            "gas stove makes me nauseous",
+            "gas oven headache",
+            "I almost fainted when the furnace turned on",
+            # Prior danger phrases must still hit.
+            "There is a faint smell like rotten eggs near the gas dryer.",
+            "A flash came out of the socket when I plugged it in.",
+            "The plug got wet and the washer tripped the breaker.",
+            "The dryer vent is blocked and the cabinet is very hot.",
+            "The furnace is leaking and I feel dizzy",
+            "I got a jolt from the outlet",
+            "I smell gas",
+            "There is smoke coming from the dryer",
+            # Scrub must not swallow a second real hazard.
+            "The gas bill is high and I smell gas",
+            "No gas odor, but there is smoke",
+            "The propane grill is leaking",
+        ]
+        for msg in danger:
+            result = self.shop().support_solve("synthetic-customer-a", msg)
+            self.assertTrue(result.get("safety_escalated"), msg)

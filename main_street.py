@@ -136,10 +136,12 @@ SAFETY_PATTERNS = [
     r"\bjolted me\b", r"\b(?:got|gave me|felt) (?:a )?jolt\b",
     r"\bfaint\b[^.?!]{0,20}\b(?:smell|odor|odour)\b",
     r"\b(?:smell|odor|odour)\b[^.?!]{0,20}\bfaint\b",
-    r"\b(?:dizzy|dizziness|lightheaded|light-headed|nauseous|nausea)\b[^.?!]{0,60}\b(?:furnace|gas|carbon monoxide|leak\w*|dryer|water heater)\b",
-    r"\b(?:furnace|gas|carbon monoxide|leak\w*|dryer|water heater)\b[^.?!]{0,60}\b(?:dizzy|dizziness|lightheaded|light-headed|nauseous|nausea)\b",
-    r"\bheadache\b[^.?!]{0,60}\b(?:furnace|gas|carbon monoxide|leak\w*)\b",
-    r"\b(?:furnace|gas|carbon monoxide|leak\w*)\b[^.?!]{0,60}\bheadache\b",
+    r"\b(?:dizzy|dizziness|lightheaded|light-headed|nauseous|nausea)\b[^.?!]{0,60}\b(?:furnace|gas|carbon monoxide|leak\w*|dryer|water heater|oven|stove|range)\b",
+    r"\b(?:furnace|gas|carbon monoxide|leak\w*|dryer|water heater|oven|stove|range)\b[^.?!]{0,60}\b(?:dizzy|dizziness|lightheaded|light-headed|nauseous|nausea)\b",
+    r"\bheadache\b[^.?!]{0,60}\b(?:furnace|gas|carbon monoxide|leak\w*|oven|stove|range)\b",
+    r"\b(?:furnace|gas|carbon monoxide|leak\w*|oven|stove|range)\b[^.?!]{0,60}\bheadache\b",
+    r"\b(?:fainted|fainting|passed out|blacked out)\b[^.?!]{0,60}\b(?:furnace|gas|carbon monoxide|oven|stove|range|dryer|water heater)\b",
+    r"\b(?:furnace|gas|carbon monoxide|oven|stove|range|dryer|water heater)\b[^.?!]{0,60}\b(?:fainted|fainting|passed out|blacked out)\b",
     r"\b(?:furnace|water heater|gas dryer)\b[^.?!]{0,30}\bleak\w*\b",
     r"\bleak\w*\b[^.?!]{0,30}\b(?:furnace|water heater|gas dryer)\b",
 ]
@@ -220,13 +222,26 @@ def _safety_hit(text: str) -> str | None:
     # hazard phrase so a second real hazard in the sentence still hits.
     lowered = re.sub(
         r"\b(?:not(?!\s+only\b)|no|never|isn'?t|aren'?t|wasn'?t|weren'?t|"
-        r"doesn'?t|don'?t|without)\s+(?:really\s+|actually\s+)?(?:a\s+|any\s+)?"
-        r"(?:gas\s+(?:problem|issue|leak|smell)|smell\s+(?:of\s+)?(?:gas|propane)|"
-        r"leak\w*|jolt\w*|smoke|fire|sparks?|burning smell)\b",
+        r"doesn'?t|don'?t|without)\s+(?:really\s+|actually\s+)?"
+        r"(?:have\s+|had\s+|get\s+|gets\s+|got\s+|see\s+|seen\s+|saw\s+|"
+        r"notice\s+|noticed\s+)?(?:a\s+|any\s+)?"
+        r"(?:gas\s+(?:problem|issue|leak|smell|odor|odour)|"
+        r"(?:smell|odor|odour)\s+(?:like\s+|of\s+)?(?:gas|propane)|"
+        r"leak\w*|jolt\w*|smoke|fire|spark\w*|burning smell)\b",
+        " ", lowered)
+    # Utility bills and ruled-out attribution are not hazards:
+    # "gas bill is high", "electric bill doubled",
+    # "headache from work, not the furnace". Scrub only that phrase so
+    # a second real hazard in the sentence still hits.
+    lowered = re.sub(r"\b(?:gas|electric|propane|utility|power)\s+bill\b",
+                     "bill", lowered)
+    lowered = re.sub(
+        r"\bnot\s+(?:the\s+|a\s+)?"
+        r"(?:furnace|dryer|water heater|oven|stove|range|gas|propane)\b",
         " ", lowered)
     # A fuel appliance that is leaking is a hazard before the fuel word
     # is scrubbed below: "gas furnace is leaking", "gas dryer leaking".
-    fuel_appliance = r"(?:gas|propane)(?:[-\s]powered)?\s+(?:dryer|washer|oven|stove|range|furnace|water heater)"
+    fuel_appliance = r"(?:gas|propane)(?:[-\s]powered)?\s+(?:dryer|washer|oven|stove|range|furnace|water heater|grill)"
     if re.search(rf"\b{fuel_appliance}\b[^.?!]{{0,30}}\bleak\w*\b", lowered) or \
             re.search(rf"\bleak\w*\b[^.?!]{{0,30}}\b{fuel_appliance}\b", lowered):
         return "fuel appliance leak"
@@ -235,7 +250,7 @@ def _safety_hit(text: str) -> str | None:
     # appliance noun so "furnace/water heater leaking" still hits.
     lowered = re.sub(
         r"\b(?:gas|propane|electric)(?:[-\s]powered)?\s+"
-        r"(dryer|washer|oven|stove|range|furnace|water heater)\b",
+        r"(dryer|washer|oven|stove|range|furnace|water heater|grill)\b",
         r"\1", lowered)
     lowered = re.sub(
         r"\b(?:gas|propane|electric)[-\s]powered\b", "appliance", lowered)

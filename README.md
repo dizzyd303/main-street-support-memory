@@ -129,7 +129,12 @@ Do not loop the live demo.
 ## Demo evidence
 
 Screenshots of the web UI demo run, trace output, and decision detail
-are the visual proof for judges. No live video demo.
+are the visual proof for judges. No live video demo. Captured from the
+local-dev web UI (`--local-dev serve`, synthetic shop, NOT MEKO):
+
+- [Demo home](docs/screenshots/01-demo-home.png)
+- [Demo run result](docs/screenshots/02-demo-run-result.png)
+- [Decision traces and structured detail](docs/screenshots/03-decision-traces-detail.png)
 
 ## Architecture
 
