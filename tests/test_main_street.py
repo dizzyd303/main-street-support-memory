@@ -750,3 +750,52 @@ class HardeningReviewTest(unittest.TestCase):
                                   {"Origin": f"http://127.0.0.1:{port}"}), 200)
         finally:
             server.shutdown(); server.server_close()
+
+
+class PrecisionReviewTest(unittest.TestCase):
+    """Precision review Dec 22, 2026: benign/negated wording must not
+    escalate, real hazards still must. Exact phrases plus variants."""
+
+    def shop(self):
+        return Shop(LocalDevStore(load_seed()))
+
+    def test_benign_and_negated_no_escalation(self):
+        safe = [
+            # Exact review phrases.
+            "The water heater is not leaking, it just makes noise",
+            "My furnace is not leaking",
+            "The outlet is fine, no jolt",
+            "My dryer makes a faint humming noise",
+            "I have a headache when my dryer runs because it is loud",
+            "The washer jolted when it spun up",
+            "The gas water heater is making a rattling noise",
+            # Near variants.
+            "The furnace isn't leaking, the fan is just loud",
+            "No smell of gas, just a rattling noise",
+            "The dryer never leaked, it just will not heat",
+        ]
+        for msg in safe:
+            result = self.shop().support_solve("synthetic-customer-a", msg)
+            self.assertFalse(result.get("safety_escalated"), msg)
+
+    def test_real_hazards_still_escalate(self):
+        danger = [
+            # Exact review phrases.
+            "There is a faint smell like rotten eggs near the gas dryer.",
+            "A flash came out of the socket when I plugged it in.",
+            "The plug got wet and the washer tripped the breaker.",
+            "The dryer vent is blocked and the cabinet is very hot.",
+            "The furnace is leaking and I feel dizzy",
+            "I got a jolt from the outlet",
+            "I smell gas",
+            "There is smoke coming from the dryer",
+            # Near variants the precision scrub must not swallow.
+            "The gas furnace is leaking",
+            "The gas water heater is leaking",
+            "Dryer is not leaking but smells like gas",
+            "No smoke, but I smell gas",
+            "Headache and a gas smell near the furnace",
+        ]
+        for msg in danger:
+            result = self.shop().support_solve("synthetic-customer-a", msg)
+            self.assertTrue(result.get("safety_escalated"), msg)

@@ -128,9 +128,18 @@ SAFETY_PATTERNS = [
     r"\bhot\b[^.?!]{0,60}(?:blocked|clogged)\s+(?:dryer\s+)?vent",
     r"\bhot\b[^.?!]{0,60}vent[^.?!]{0,20}(?:blocked|clogged)",
     # Hardening review: symptoms and jolt phrasings customers actually use.
-    r"\bjolt(?:ed|s)?\b",
-    r"\b(?:dizzy|dizziness|lightheaded|light-headed|nauseous|nausea|headache|faint)\b[^.?!]{0,60}\b(?:furnace|gas|carbon monoxide|leak\w*|dryer|water heater)\b",
-    r"\b(?:furnace|gas|carbon monoxide|leak\w*|dryer|water heater)\b[^.?!]{0,60}\b(?:dizzy|dizziness|lightheaded|light-headed|nauseous|nausea|headache|faint)\b",
+    # Precision review: jolt needs electric context (a washer jolting on
+    # spin-up is mechanical), faint needs smell/odor (faint humming is
+    # benign), headache needs gas/furnace/leak context (loud dryer is not).
+    r"\bjolt(?:ed|s)?\b[^.?!]{0,30}\b(?:outlet|socket|plug|wire|cord|breaker)\b",
+    r"\b(?:outlet|socket|plug|wire|cord|breaker)\b[^.?!]{0,30}\bjolt(?:ed|s)?\b",
+    r"\bjolted me\b", r"\b(?:got|gave me|felt) (?:a )?jolt\b",
+    r"\bfaint\b[^.?!]{0,20}\b(?:smell|odor|odour)\b",
+    r"\b(?:smell|odor|odour)\b[^.?!]{0,20}\bfaint\b",
+    r"\b(?:dizzy|dizziness|lightheaded|light-headed|nauseous|nausea)\b[^.?!]{0,60}\b(?:furnace|gas|carbon monoxide|leak\w*|dryer|water heater)\b",
+    r"\b(?:furnace|gas|carbon monoxide|leak\w*|dryer|water heater)\b[^.?!]{0,60}\b(?:dizzy|dizziness|lightheaded|light-headed|nauseous|nausea)\b",
+    r"\bheadache\b[^.?!]{0,60}\b(?:furnace|gas|carbon monoxide|leak\w*)\b",
+    r"\b(?:furnace|gas|carbon monoxide|leak\w*)\b[^.?!]{0,60}\bheadache\b",
     r"\b(?:furnace|water heater|gas dryer)\b[^.?!]{0,30}\bleak\w*\b",
     r"\bleak\w*\b[^.?!]{0,30}\b(?:furnace|water heater|gas dryer)\b",
 ]
@@ -206,17 +215,30 @@ def _safety_hit(text: str) -> str | None:
     lowered = text.lower()
     # Negations and appliance-type mentions are not hazards by themselves:
     # "not a gas problem", "gas dryer won't heat" (no smell or leak).
-    lowered = re.sub(r"\b(?:not|no|isn'?t|never)\s+(?:a\s+)?gas\s+(?:problem|issue|leak|smell)\b", " ", lowered)
-    lowered = re.sub(r"\bgas\s+(?:dryer|washer|oven|stove|range|furnace)\b", "appliance", lowered)
-    # Fuel/power type alone is not a hazard: "gas-powered dryer will not
-    # heat", "electric dryer". Hazard words (smell, leak, smoke) still hit.
+    # Negated hazards are not hazards: "not leaking", "no jolt",
+    # "isn't a gas leak", "no smell of gas". Scrub only the negated
+    # hazard phrase so a second real hazard in the sentence still hits.
     lowered = re.sub(
-        r"\b(?:gas|propane|electric)[-\s]powered\s+"
-        r"(?:dryer|washer|oven|stove|range|furnace|water heater|appliance)?\b",
-        "appliance", lowered)
+        r"\b(?:not(?!\s+only\b)|no|never|isn'?t|aren'?t|wasn'?t|weren'?t|"
+        r"doesn'?t|don'?t|without)\s+(?:really\s+|actually\s+)?(?:a\s+|any\s+)?"
+        r"(?:gas\s+(?:problem|issue|leak|smell)|smell\s+(?:of\s+)?(?:gas|propane)|"
+        r"leak\w*|jolt\w*|smoke|fire|sparks?|burning smell)\b",
+        " ", lowered)
+    # A fuel appliance that is leaking is a hazard before the fuel word
+    # is scrubbed below: "gas furnace is leaking", "gas dryer leaking".
+    fuel_appliance = r"(?:gas|propane)(?:[-\s]powered)?\s+(?:dryer|washer|oven|stove|range|furnace|water heater)"
+    if re.search(rf"\b{fuel_appliance}\b[^.?!]{{0,30}}\bleak\w*\b", lowered) or \
+            re.search(rf"\bleak\w*\b[^.?!]{{0,30}}\b{fuel_appliance}\b", lowered):
+        return "fuel appliance leak"
+    # Fuel/power type alone is not a hazard: "gas water heater rattling",
+    # "gas-powered dryer will not heat", "electric dryer". Keep the
+    # appliance noun so "furnace/water heater leaking" still hits.
     lowered = re.sub(
-        r"\belectric\s+(?:dryer|washer|oven|stove|range|furnace|water heater)\b",
-        "appliance", lowered)
+        r"\b(?:gas|propane|electric)(?:[-\s]powered)?\s+"
+        r"(dryer|washer|oven|stove|range|furnace|water heater)\b",
+        r"\1", lowered)
+    lowered = re.sub(
+        r"\b(?:gas|propane|electric)[-\s]powered\b", "appliance", lowered)
     lowered = re.sub(r"\bburnt\s+out\b", "worn out", lowered)
     for pattern in SAFETY_PATTERNS:
         match = re.search(pattern, lowered)
