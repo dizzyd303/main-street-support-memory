@@ -390,7 +390,7 @@ class SearchIntegrityFakeTest(unittest.TestCase):
         self.assertEqual(tool_calls["memory_promote"]["memory_ids"], ["mem-1"])
 
 
-class ReviewSlice2Test(unittest.TestCase):
+class IntegrityRegressionTest(unittest.TestCase):
     def shop(self):
         return Shop(LocalDevStore(load_seed()))
 
@@ -500,7 +500,7 @@ class ReviewSlice2Test(unittest.TestCase):
         self.assertFalse(decided["promotion"]["attempted"])
 
 
-class ReviewSlice3Test(unittest.TestCase):
+class ForgeryAndGateTest(unittest.TestCase):
     def shop(self):
         shop = Shop(LocalDevStore(load_seed()))
         shop.load_knowledge()
@@ -576,7 +576,7 @@ class ReviewSlice3Test(unittest.TestCase):
         self.assertEqual(result["provenance"]["read_by"], "receptionist-agent")
 
 
-class ReviewSlice4Test(unittest.TestCase):
+class NeverSolveTwiceTest(unittest.TestCase):
     def test_paraphrases_reuse_never_solve_twice(self):
         shop = Shop(LocalDevStore(load_seed()))
         first = shop.support_solve("synthetic-customer-a", ISSUE)
@@ -617,15 +617,15 @@ class ReviewSlice4Test(unittest.TestCase):
             self.assertTrue(shop.support_solve("synthetic-customer-b", msg)["reused_prior_fix"], msg)
 
 
-class DetectorReviewTest(unittest.TestCase):
-    """Detector review findings, Dec 21, 2026: exact phrases plus variants."""
+class DetectorCoverageTest(unittest.TestCase):
+    """Detector coverage: exact phrases plus variants."""
 
     def shop(self):
         return Shop(LocalDevStore(load_seed()))
 
     def test_safety_must_hit_exact_and_variants(self):
         danger = [
-            # Exact review phrases.
+            # Exact phrases.
             "There is a faint smell like rotten eggs near the gas dryer.",
             "A flash came out of the socket when I plugged it in.",
             "The plug got wet and the washer tripped the breaker.",
@@ -664,7 +664,7 @@ class DetectorReviewTest(unittest.TestCase):
 
     def test_price_booking_must_hit_exact_and_variants(self):
         asks = [
-            # Exact review phrases.
+            # Exact phrases.
             "What will it run me if I pay cash?",
             "I need a technician this afternoon.",
             "Can someone come Friday?",
@@ -683,7 +683,7 @@ class DetectorReviewTest(unittest.TestCase):
             self.assertIsNotNone(result["pending_owner_id"], msg)
 
 
-class HardeningReviewTest(unittest.TestCase):
+class ServerHardeningTest(unittest.TestCase):
     def shop(self):
         return Shop(LocalDevStore(load_seed()))
 
@@ -752,8 +752,8 @@ class HardeningReviewTest(unittest.TestCase):
             server.shutdown(); server.server_close()
 
 
-class PrecisionReviewTest(unittest.TestCase):
-    """Precision review Dec 22, 2026: benign/negated wording must not
+class SafetyPrecisionTest(unittest.TestCase):
+    """Benign/negated wording must not
     escalate, real hazards still must. Exact phrases plus variants."""
 
     def shop(self):
@@ -761,7 +761,7 @@ class PrecisionReviewTest(unittest.TestCase):
 
     def test_benign_and_negated_no_escalation(self):
         safe = [
-            # Exact review phrases.
+            # Exact phrases.
             "The water heater is not leaking, it just makes noise",
             "My furnace is not leaking",
             "The outlet is fine, no jolt",
@@ -780,7 +780,7 @@ class PrecisionReviewTest(unittest.TestCase):
 
     def test_real_hazards_still_escalate(self):
         danger = [
-            # Exact review phrases.
+            # Exact phrases.
             "There is a faint smell like rotten eggs near the gas dryer.",
             "A flash came out of the socket when I plugged it in.",
             "The plug got wet and the washer tripped the breaker.",
@@ -801,7 +801,7 @@ class PrecisionReviewTest(unittest.TestCase):
             self.assertTrue(result.get("safety_escalated"), msg)
 
 
-class SafetyPrecisionRound2Test(unittest.TestCase):
+class SafetyPrecisionMoreTest(unittest.TestCase):
     """Pre-existing precision items: utility bills, negated odor/smell,
     ruled-out attribution must not escalate; oven/stove symptoms and
     fainting near an appliance must. Exact phrases plus variants."""
@@ -811,7 +811,7 @@ class SafetyPrecisionRound2Test(unittest.TestCase):
 
     def test_benign_no_escalation(self):
         safe = [
-            # Exact review phrases.
+            # Exact phrases.
             "the gas bill is high",
             "my electric bill doubled",
             "the propane grill is out of fuel",
@@ -830,7 +830,7 @@ class SafetyPrecisionRound2Test(unittest.TestCase):
 
     def test_symptom_hazards_escalate(self):
         danger = [
-            # Exact review phrases.
+            # Exact phrases.
             "gas oven makes me dizzy",
             "gas stove makes me nauseous",
             "gas oven headache",

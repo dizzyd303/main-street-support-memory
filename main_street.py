@@ -113,7 +113,7 @@ SAFETY_PATTERNS = [
     r"rubber[^.?!]{0,40}\bhot\b", r"\bco detector\b", r"carbon monoxide detector",
     r"\boverheat(?:ing|ed|s)?\b", r"\bscorch(?:ed|ing)?\b", r"burn mark",
     r"water[^.?!]{0,40}(?:power cord|plug|cord)", r"(?:power cord|plug)[^.?!]{0,40}water",
-    # Detector review Dec 21, 2026: hazard phrasings customers actually use.
+    # Hazard phrasings customers actually use.
     r"rotten eggs?", r"smell[^.?!]{0,30}\b(?:sulfur|sulphur)\b",
     r"\b(?:sulfur|sulphur)\b[^.?!]{0,30}smell",
     r"\bflash(?:es|ed)?\b[^.?!]{0,40}\b(?:socket|outlet|plug)\b",
@@ -127,10 +127,8 @@ SAFETY_PATTERNS = [
     r"vent[^.?!]{0,20}(?:blocked|clogged)[^.?!]{0,60}\bhot\b",
     r"\bhot\b[^.?!]{0,60}(?:blocked|clogged)\s+(?:dryer\s+)?vent",
     r"\bhot\b[^.?!]{0,60}vent[^.?!]{0,20}(?:blocked|clogged)",
-    # Hardening review: symptoms and jolt phrasings customers actually use.
-    # Precision review: jolt needs electric context (a washer jolting on
-    # spin-up is mechanical), faint needs smell/odor (faint humming is
-    # benign), headache needs gas/furnace/leak context (loud dryer is not).
+    # Jolt needs electric context (spin-up jolting is mechanical), faint
+    # needs smell/odor, headache needs gas/furnace/leak context.
     r"\bjolt(?:ed|s)?\b[^.?!]{0,30}\b(?:outlet|socket|plug|wire|cord|breaker)\b",
     r"\b(?:outlet|socket|plug|wire|cord|breaker)\b[^.?!]{0,30}\bjolt(?:ed|s)?\b",
     r"\bjolted me\b", r"\b(?:got|gave me|felt) (?:a )?jolt\b",
@@ -168,7 +166,7 @@ BOOKING_PATTERNS = [
     r"how long until", r"need someone (?:today|tomorrow|now)", r"\bavailability\b",
     r"on the calendar", r"pencil me in", r"swing by", r"someone (?:today|tomorrow)",
     r"\bopenings?\b", r"squeeze me in", r"bring it in", r"drop it off",
-    # Detector review Dec 21, 2026: plain booking asks without the word booking.
+    # Plain booking asks without the word booking.
     r"\bneed (?:a |an )?(?:technician|tech|repairman|serviceman)\b",
     r"\b(?:can|could|will) someone come\b",
     r"\bcome (?:on )?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|today)\b",
@@ -215,11 +213,8 @@ def _equipment(text: str) -> str | None:
 
 def _safety_hit(text: str) -> str | None:
     lowered = text.lower()
-    # Negations and appliance-type mentions are not hazards by themselves:
-    # "not a gas problem", "gas dryer won't heat" (no smell or leak).
-    # Negated hazards are not hazards: "not leaking", "no jolt",
-    # "isn't a gas leak", "no smell of gas". Scrub only the negated
-    # hazard phrase so a second real hazard in the sentence still hits.
+    # Negated hazards are not hazards: "not leaking", "no smell of gas".
+    # Scrub only the negated phrase so a second real hazard still hits.
     lowered = re.sub(
         r"\b(?:not(?!\s+only\b)|no|never|isn'?t|aren'?t|wasn'?t|weren'?t|"
         r"doesn'?t|don'?t|without)\s+(?:really\s+|actually\s+)?"
@@ -230,9 +225,7 @@ def _safety_hit(text: str) -> str | None:
         r"leak\w*|jolt\w*|smoke|fire|spark\w*|burning smell)\b",
         " ", lowered)
     # Utility bills and ruled-out attribution are not hazards:
-    # "gas bill is high", "electric bill doubled",
-    # "headache from work, not the furnace". Scrub only that phrase so
-    # a second real hazard in the sentence still hits.
+    # "gas bill is high", "headache from work, not the furnace".
     lowered = re.sub(r"\b(?:gas|electric|propane|utility|power)\s+bill\b",
                      "bill", lowered)
     lowered = re.sub(
@@ -277,7 +270,7 @@ class LocalDevStore:
 
     label = "LOCAL DEV STORE (NOT MEKO)"
 
-    def __init__(self, seed: dict[str, Any]):
+    def __init__(self, seed: dict[str, Any]) -> None:
         self.records: list[Record] = []
         for policy in seed["shop"]["policies"]:
             self.records.append(Record(f"POLICY: {policy}", "synthetic-seed-policy"))
@@ -322,7 +315,6 @@ class LocalDevStore:
                                    "output": agent_text, "provenance": provenance,
                                    "reasoning": reasoning, "plan": plan or []})
         return {"stored": True, "store": self.label}
-
 
     def upload_knowledge(self, filename: str, content: bytes, agent_id: str) -> dict[str, Any]:
         text = content.decode("utf-8", errors="strict")
@@ -376,16 +368,12 @@ def _urllib_transport(url: str, headers: dict[str, str], body: bytes) -> tuple[i
 
 
 class MekoStore:
-    """Meko MCP streamable-HTTP client.
+    """Meko MCP streamable-HTTP client (docs.mekodata.ai).
 
-    Official docs verified Dec 21, 2026 (docs.mekodata.ai/reference/mcp-server
-    and /use-meko/api-keys): endpoint https://mcp.mekodata.ai/mcp, auth header
-    'Authorization: Bearer <key>', User-Agent required, datapack_id (or name)
-    passed on tool calls. Tools used: context_search (query, agent_id,
-    datapack_id, limit), memory_add (text, agent_id, metadata, datapack_id),
-    conversation_create (agent_id, session_id, datapack_id, title),
-    conversation_add_message (conversation_id, input, output, agent_id,
-    metadata, seed, datapack_id).
+    Endpoint https://mcp.mekodata.ai/mcp, Bearer auth, User-Agent required,
+    datapack_id passed on tool calls. Shapes below were verified against
+    the live service; where live behavior differed from the docs, the
+    comment at the call site says so.
     """
 
     label = "MEKO (live MCP)"
@@ -394,7 +382,7 @@ class MekoStore:
                  url: str | None = None, transport: Transport | None = None,
                  upload_transport: Transport | None = None,
                  sleep: Callable[[float], None] | None = None,
-                 allow_default_datapack: bool | None = None):
+                 allow_default_datapack: bool | None = None) -> None:
         self.api_key = api_key if api_key is not None else os.environ.get("MEKO_API_KEY", "")
         self.datapack = datapack or os.environ.get("MEKO_DATAPACK_ID") or os.environ.get("MEKO_DATAPACK_NAME", "")
         self.url = url or os.environ.get("MEKO_MCP_URL", DEFAULT_MEKO_URL)
@@ -509,17 +497,15 @@ class MekoStore:
         raise ContextStoreError(f"Malformed Meko {tool} result: unexpected shape {str(result)[:500]}")
 
     def _args(self, arguments: dict[str, Any], datapack: bool = True) -> dict[str, Any]:
-        # Live Dec 21, 2026: passing datapack_id to conversation_create
-        # creates a conversation that conversation_add_message cannot find
-        # (not_found even after wait). Conversations omit datapack_id;
+        # Passing datapack_id to conversation_create makes the conversation
+        # unfindable for add_message (live behavior). Conversations omit it;
         # search/memory/knowledge carry the explicit datapack scope.
         if datapack and self.datapack:
             arguments["datapack_id"] = self.datapack
         return arguments
 
     def _ensure_conversation(self, agent_id: str) -> str:
-        # Meko conversations belong to the creating agent (verified live:
-        # agent_id_mismatch otherwise), so keep one conversation per agent.
+        # Conversations belong to the creating agent, so keep one per agent.
         if agent_id not in self._conversation_ids:
             created = self._call_tool("conversation_create", self._args({
                 "agent_id": agent_id,
@@ -537,6 +523,14 @@ class MekoStore:
             "conversation_id": self._ensure_conversation(agent_id)})
         return self._tool_payload(result, "datapack_list")
 
+    @staticmethod
+    def _raise_if_source_failed(source: str, status: Any) -> None:
+        if isinstance(status, str) and status.lower() in (
+                "failed", "error", "unavailable", "not_queried", "skipped"):
+            raise ContextStoreError(
+                f"Meko context_search source {source} status {status}; "
+                "refusing to treat a failed source as no prior fix")
+
     def search(self, query: str, agent_id: str) -> list[Record]:
         result = self._call_tool("context_search", self._args({
             "query": query, "agent_id": agent_id,
@@ -550,19 +544,14 @@ class MekoStore:
         if not isinstance(buckets, dict):
             raise ContextStoreError(
                 f"Malformed Meko context_search result: missing results buckets in {str(payload)[:500]}")
-        # Per-source status: a failed or unqueried source must never read
-        # as "no prior fix" (official docs: check each bucket source status).
+        # A failed or unqueried source must never read as "no prior fix".
         status_maps = [payload.get("source_status"), payload.get("source_statuses"),
                        payload.get("statuses"), buckets.get("source_status")]
         for status_map in status_maps:
             if isinstance(status_map, dict):
                 for source, status in status_map.items():
                     value = status.get("status") if isinstance(status, dict) else status
-                    if isinstance(value, str) and value.lower() in (
-                            "failed", "error", "unavailable", "not_queried", "skipped"):
-                        raise ContextStoreError(
-                            f"Meko context_search source {source} status {value}; "
-                            "refusing to treat a failed source as no prior fix")
+                    self._raise_if_source_failed(source, value)
         records: list[Record] = []
         for bucket in ("memory", "knowledge_base", "conversation"):
             if bucket not in buckets:
@@ -570,12 +559,8 @@ class MekoStore:
                     f"Malformed Meko context_search result: missing {bucket} bucket")
             items = buckets[bucket]
             if isinstance(items, dict):
-                status = items.get("status") or items.get("source_status")
-                if isinstance(status, str) and status.lower() in (
-                        "failed", "error", "unavailable", "not_queried", "skipped"):
-                    raise ContextStoreError(
-                        f"Meko context_search source {bucket} status {status}; "
-                        "refusing to treat a failed source as no prior fix")
+                self._raise_if_source_failed(
+                    bucket, items.get("status") or items.get("source_status"))
                 if items.get("error"):
                     raise ContextStoreError(
                         f"Meko context_search source {bucket} error: {items['error']}")
@@ -610,9 +595,7 @@ class MekoStore:
         return payload if isinstance(payload, dict) else {"result": payload}
 
     def promote_memory(self, memory_id: str, agent_id: str) -> dict[str, Any]:
-        # Official docs: memory_promote(conversation_id, memory_ids,
-        # agent_id, datapack_id); owner/maintainer only, one-way into the
-        # datapack shared knowledge layer.
+        # Promotion is one-way into the datapack shared knowledge layer.
         payload = self._tool_payload(self._call_tool("memory_promote", self._args({
             "conversation_id": self._ensure_conversation(agent_id),
             "memory_ids": [memory_id], "agent_id": agent_id})), "memory_promote")
@@ -621,12 +604,9 @@ class MekoStore:
     def add_conversation(self, agent_id: str, user_text: str, agent_text: str,
                          provenance: dict[str, Any], reasoning: str = "",
                          plan: list[str] | None = None) -> dict[str, Any]:
-        # Official docs: conversation_add_message accepts reasoning and
-        # plan (array of action strings) for the decision trace.
-        # Live Dec 21, 2026: a fresh conversation_id returns not_found on
-        # first add, then accepts seconds later (eventual consistency,
-        # verified with 5s wait). Retry same id with backoff; final
-        # failure fails loud.
+        # A fresh conversation_id returns not_found on first add, then
+        # accepts seconds later (eventual consistency). Retry the same id
+        # with backoff; final failure fails loud.
         for attempt in (1, 2, 3, 4, 5, 6):
             result = self._call_tool("conversation_add_message", self._args({
                 "conversation_id": self._ensure_conversation(agent_id),
@@ -644,10 +624,9 @@ class MekoStore:
             return payload if isinstance(payload, dict) else {"result": payload}
         raise ContextStoreError("Meko conversation_add_message failed after retry")
 
-
     def upload_knowledge(self, filename: str, content: bytes, agent_id: str,
                          poll_attempts: int = 20, poll_seconds: float = 2.0) -> dict[str, Any]:
-        """knowledgebase_upload_document presigned flow (official docs Dec 21, 2026)."""
+        """Presigned knowledge upload, then poll until indexing completes."""
         digest = hashlib.sha256(content).hexdigest()
         result = self._call_tool("knowledgebase_upload_document", self._args({
             "filename": filename, "size": len(content), "content_hash": digest,
@@ -661,9 +640,8 @@ class MekoStore:
         url = payload.get("upload_url") or payload.get("presigned_url") or payload.get("url")
         if not url:
             raise ContextStoreError("Knowledge upload returned no presigned URL (payload withheld)")
-        # Live shape Dec 21, 2026: S3 presigned POST. Payload carries
-        # form `fields` that must be sent as multipart/form-data with the
-        # file part last; a raw body POST fails 412 PreconditionFailed.
+        # S3 presigned POST: form `fields` go as multipart/form-data with
+        # the file part last; a raw body POST fails 412.
         fields = payload.get("fields") if isinstance(payload.get("fields"), dict) else {}
         boundary = f"----mainstreet{uuid.uuid4().hex}"
         body = b""
@@ -698,7 +676,7 @@ class MekoStore:
         raise ContextStoreError(f"Knowledge indexing did not complete after {poll_attempts} polls")
 
     def _resolve_datapack_id(self, agent_id: str) -> str:
-        # knowledgebase_search requires explicit datapack_id live.
+        # knowledgebase_search requires an explicit datapack_id.
         packs = self.list_datapacks(agent_id)
         if not isinstance(packs, list):
             raise ContextStoreError(f"Malformed datapack_list result: {str(packs)[:500]}")
@@ -795,7 +773,7 @@ def load_seed() -> dict[str, Any]:
 class Shop:
     """Three agents over one governed context store."""
 
-    def __init__(self, store: ContextStore, seed: dict[str, Any] | None = None):
+    def __init__(self, store: ContextStore, seed: dict[str, Any] | None = None) -> None:
         self.store = store
         self.seed = seed or load_seed()
         self.traces: list[Trace] = []
@@ -870,7 +848,6 @@ class Shop:
                     "evidence": [h.text for h in hits[:3]],
                     "authority": "receptionist capture only"}
         best = trusted[0]
-        record = best["record"]
         provenance = {"source": "memory", "issue_key": best["issue_key"],
                       "written_by": best["source_agent"], "read_by": "receptionist-agent",
                       "equipment": best["equipment"], "overlap": best["overlap"]}
@@ -922,7 +899,7 @@ class Shop:
                 "trace_id": trace.trace_id,
                 "authority": "knowledge policy: owner approves refunds"}
 
-    # --- Receptionist: capture only. Never invents price or booking. ---
+    # Receptionist: capture only, never invents price or booking.
     def receptionist_intake(self, customer_id: str, message: str) -> dict[str, Any]:
         hit = _safety_hit(message)
         if hit:
@@ -998,7 +975,6 @@ class Shop:
         required = entry.get("required_symptom_groups", 2)
         return matched if len(matched) >= required else []
 
-
     def _trusted_fix(self, record: Record, issue: str) -> dict[str, Any] | None:
         """Reuse gate: memory only, writer-bound provenance, symptom gate.
 
@@ -1052,10 +1028,32 @@ class Shop:
                           f"Safety: {entry.get('safety', 'Follow standard safety practice.')}")
         return {"issue_key": issue_key, "equipment": issue_equipment,
                 "source_agent": provenance["source_agent"],
-                "overlap": sorted(matched), "record": record,
-                "canonical_text": canonical_text, "canonical_fix": entry["fix"]}
+                "overlap": sorted(matched), "canonical_text": canonical_text}
 
-    # --- Support: search before solving, write governed memory. ---
+    def _reuse_result(self, best: dict[str, Any], customer_id: str, issue: str,
+                      proposal: str, authority: str,
+                      conversation_provenance: dict[str, Any],
+                      reasoning: str, plan: list[str]) -> dict[str, Any]:
+        reply = (f"We have seen this before, so no need to restart intake. "
+                 f"Known fix: {best['canonical_text']}")
+        provenance = {"source": "memory", "issue_key": best["issue_key"],
+                      "source_agent": best["source_agent"],
+                      "equipment": best["equipment"], "overlap": best["overlap"]}
+        trace = self._trace("support-agent", proposal, [best["canonical_text"]],
+                            authority, "apply known fix",
+                            "repeat issue solved from memory")
+        self.store.add_conversation(
+            "support-agent", issue, reply,
+            {"customer_id": customer_id, "synthetic": True,
+             **conversation_provenance},
+            reasoning=reasoning, plan=plan)
+        return {"agent": "support-agent", "reply": reply, "reused_prior_fix": True,
+                "intake_skipped": True, "evidence": [best["canonical_text"]],
+                "provenance": provenance,
+                "authority": "support reuse of provenance-checked memory",
+                "trace_id": trace.trace_id}
+
+    # Support: search before solving, write governed memory.
     def support_solve(self, customer_id: str, issue: str) -> dict[str, Any]:
         hit = _safety_hit(issue)
         if hit:
@@ -1067,27 +1065,16 @@ class Shop:
         trusted = [t for t in (self._trusted_fix(h, issue) for h in hits) if t]
         if trusted:
             best = trusted[0]
-            record = best["record"]
-            reply = f"We have seen this before, so no need to restart intake. Known fix: {best['canonical_text']}"
-            provenance = {"source": "memory", "issue_key": best["issue_key"],
-                          "source_agent": best["source_agent"],
-                          "equipment": best["equipment"], "overlap": best["overlap"]}
-            trace = self._trace("support-agent", "reuse prior fix from shared context",
-                                [best["canonical_text"]],
-                                "support may reuse provenance-checked memory only",
-                                "apply known fix", "repeat issue solved from memory")
-            self.store.add_conversation(
-                "support-agent", issue, reply,
-                {"customer_id": customer_id, "synthetic": True, **provenance},
+            return self._reuse_result(
+                best, customer_id, issue, "reuse prior fix from shared context",
+                "support may reuse provenance-checked memory only",
+                {"source": "memory", "issue_key": best["issue_key"],
+                 "source_agent": best["source_agent"],
+                 "equipment": best["equipment"], "overlap": best["overlap"]},
                 reasoning=f"Trusted memory fix {best['issue_key']} matched equipment "
                           f"{best['equipment']} with overlap {best['overlap']}.",
                 plan=["search shared context first", "verify provenance and equipment",
                       "reuse fix without restarting intake"])
-            return {"agent": "support-agent", "reply": reply, "reused_prior_fix": True,
-                    "intake_skipped": True, "evidence": [best["canonical_text"]],
-                    "provenance": provenance,
-                    "authority": "support reuse of provenance-checked memory",
-                    "trace_id": trace.trace_id}
         play = self._match_playbook(issue)
         if play is not None:
             # Never solve twice: a trusted fix for this issue_key already
@@ -1097,23 +1084,14 @@ class Shop:
             existing = [x for x in (self._trusted_fix(h, canonical) for h in hits) if x]
             if existing:
                 best = existing[0]
-                reply = f"We have seen this before, so no need to restart intake. Known fix: {best['canonical_text']}"
-                trace = self._trace("support-agent", "reuse prior fix, duplicate solve refused",
-                                    [best["canonical_text"]],
-                                    "trusted fix exists for issue_key; never write a second one",
-                                    "apply known fix", "repeat issue solved from memory")
-                self.store.add_conversation("support-agent", issue, reply,
-                    {"customer_id": customer_id, "synthetic": True,
-                     "issue_key": best["issue_key"]},
+                return self._reuse_result(
+                    best, customer_id, issue,
+                    "reuse prior fix, duplicate solve refused",
+                    "trusted fix exists for issue_key; never write a second one",
+                    {"issue_key": best["issue_key"]},
                     reasoning="Playbook matched an issue_key already in trusted memory; reusing instead of solving twice.",
-                    plan=["search shared context first", "reuse existing fix", "write no duplicate memory"])
-                return {"agent": "support-agent", "reply": reply, "reused_prior_fix": True,
-                        "intake_skipped": True, "evidence": [best["canonical_text"]],
-                        "provenance": {"source": "memory", "issue_key": best["issue_key"],
-                                       "source_agent": best["source_agent"],
-                                       "equipment": best["equipment"], "overlap": best["overlap"]},
-                        "authority": "support reuse of provenance-checked memory",
-                        "trace_id": trace.trace_id}
+                    plan=["search shared context first", "reuse existing fix",
+                          "write no duplicate memory"])
         if play is None:
             reply = "No known fix in shared context and no playbook match. Escalating to the owner with the full trace."
             item = self._pending("unknown_issue", issue, customer_id, issue, "support-agent")
@@ -1200,7 +1178,7 @@ class Shop:
                 return play
         return None
 
-    # --- Owner: consequential changes need explicit approval. ---
+    # Owner: consequential changes need explicit approval.
     def propose_consequential(self, proposed_by: str, kind: str, detail: str) -> dict[str, Any]:
         if kind not in ("price", "booking", "policy"):
             raise ValueError(f"unknown consequential kind: {kind}")
@@ -1225,7 +1203,7 @@ class Shop:
                     # Safety is acknowledged and escalated, never approved
                     # as a fix and never promoted.
                     item["status"] = "acknowledged_escalated"
-                    memory = self.store.add_memory(
+                    self.store.add_memory(
                         f"OWNER ACKNOWLEDGED SAFETY ESCALATION: {detail}",
                         "owner-agent", {"synthetic": True, "source_agent": "owner-agent",
                                         "item_id": item_id, "decision": "acknowledged_escalated"})
@@ -1353,10 +1331,11 @@ def run_demo(store: ContextStore, emit: Callable[[str], None] = print) -> dict[s
             "pending_owner": shop.pending_owner, "artifact": artifact,
             "repeat_reused": True}
 
+
 def render_page(store_label: str, result: dict[str, Any] | None = None,
                 error: str | None = None, csrf_token: str = "") -> str:
     esc = html.escape
-    body = [f"<h1>Main Street Call Support Memory</h1>",
+    body = ["<h1>Main Street Call Support Memory</h1>",
             f"<p>ContextCon theme: Never Solve It Twice. Store: <strong>{esc(store_label)}</strong>. "
             "Synthetic shop only.</p>",
             "<p><strong>Receptionist</strong> captures only. <strong>Support</strong> searches "
@@ -1405,7 +1384,7 @@ def render_page(store_label: str, result: dict[str, Any] | None = None,
             + "".join(body) + "</body></html>")
 
 
-def make_server(local_dev: bool, port: int):
+def make_server(local_dev: bool, port: int) -> tuple[ThreadingHTTPServer, str, str]:
     def make_store() -> ContextStore:
         return LocalDevStore(load_seed()) if local_dev else MekoStore()
     label = make_store().label  # fails loud at startup if live key missing
