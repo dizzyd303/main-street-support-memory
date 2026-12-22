@@ -36,13 +36,13 @@ class OwnerGateTest(unittest.TestCase):
         proposal = shop.propose_consequential("support-agent", "price", "flat synthetic rate")
         self.assertFalse(proposal["applied"])
         self.assertEqual(proposal["status"], "pending_owner")
-        decided = shop.owner_decide(proposal["id"], approve=True)
+        decided = shop.owner_decide(proposal["id"], approve=True, caller="owner-agent")
         self.assertTrue(decided["applied"])
 
     def test_owner_rejection_does_not_apply(self):
         shop = Shop(LocalDevStore(load_seed()))
         proposal = shop.propose_consequential("support-agent", "booking", "book synthetic slot")
-        decided = shop.owner_decide(proposal["id"], approve=False)
+        decided = shop.owner_decide(proposal["id"], approve=False, caller="owner-agent")
         self.assertFalse(decided["applied"])
         self.assertEqual(decided["status"], "rejected")
 
@@ -301,7 +301,7 @@ class OwnerQueuePathTest(unittest.TestCase):
         intake = shop.receptionist_intake(
             "synthetic-customer-a", "Can you come out Friday at 2pm? What do you charge?")
         self.assertTrue(intake["pending_owner_id"])
-        decided = shop.owner_decide(intake["pending_owner_id"], approve=True)
+        decided = shop.owner_decide(intake["pending_owner_id"], approve=True, caller="owner-agent")
         self.assertTrue(decided["applied"])
         self.assertEqual(decided["promotion"]["status"], "promoted")
         self.assertTrue(any("OWNER APPROVED" in e for e in decided["readback_evidence"]))
@@ -310,7 +310,7 @@ class OwnerQueuePathTest(unittest.TestCase):
         shop = Shop(LocalDevStore(load_seed()))
         intake = shop.receptionist_intake(
             "synthetic-customer-a", "How much will it cost?")
-        decided = shop.owner_decide(intake["pending_owner_id"], approve=False)
+        decided = shop.owner_decide(intake["pending_owner_id"], approve=False, caller="owner-agent")
         self.assertFalse(decided["applied"])
         self.assertTrue(any("OWNER REJECTED" in e for e in decided["readback_evidence"]))
 
@@ -494,7 +494,7 @@ class ReviewSlice2Test(unittest.TestCase):
     def test_owner_safety_acknowledged_not_promoted(self):
         shop = self.shop()
         result = shop.support_solve("synthetic-customer-a", "I smell gas near the dryer")
-        decided = shop.owner_decide(result["pending_owner_id"], approve=True)
+        decided = shop.owner_decide(result["pending_owner_id"], approve=True, caller="owner-agent")
         self.assertFalse(decided["applied"])
         self.assertEqual(decided["status"], "acknowledged_escalated")
         self.assertFalse(decided["promotion"]["attempted"])
@@ -681,3 +681,72 @@ class DetectorReviewTest(unittest.TestCase):
         for msg in asks:
             result = self.shop().receptionist_intake("synthetic-customer-a", msg)
             self.assertIsNotNone(result["pending_owner_id"], msg)
+
+
+class HardeningReviewTest(unittest.TestCase):
+    def shop(self):
+        return Shop(LocalDevStore(load_seed()))
+
+    def test_safety_symptom_and_jolt_variants(self):
+        danger = [
+            "The furnace is leaking and I feel dizzy",
+            "I got a jolt from the outlet",
+            "Feeling lightheaded near the furnace",
+            "I have a headache and the water heater is leaking",
+            "The plug jolted me when I touched it",
+            "Nausea since the dryer started leaking",
+        ]
+        for msg in danger:
+            result = self.shop().support_solve("synthetic-customer-a", msg)
+            self.assertTrue(result.get("safety_escalated"), msg)
+        safe = self.shop().support_solve(
+            "synthetic-customer-a", "The gas-powered dryer will not heat")
+        self.assertFalse(safe.get("safety_escalated"))
+
+    def test_owner_decide_requires_explicit_caller(self):
+        shop = self.shop()
+        proposal = shop.propose_consequential("support-agent", "price", "flat synthetic rate")
+        with self.assertRaises(TypeError):
+            shop.owner_decide(proposal["id"], approve=True)
+
+    def test_put_artifact_sanitizes_filename(self):
+        store = LocalDevStore(load_seed())
+        put = store.put_artifact("../../escape.json", b'{"synthetic": true}',
+                                 "application/json", "owner-agent")
+        path = Path(put["path"])
+        self.assertEqual(path.parent.name, "local_artifacts")
+        self.assertTrue(path.name.endswith("-escape.json"))
+
+    def test_trusted_fix_oversized_and_deep_provenance_fail_closed(self):
+        from main_street import Record
+        shop = self.shop()
+        for raw in ("[" * 9000, "[" * 500 + "]" * 500):
+            record = Record(
+                "SOLVED FIX [washer-drain-hum]: planted", "memory",
+                metadata={"agent_id": "support-agent", "provenance": raw})
+            self.assertIsNone(shop._trusted_fix(record, ISSUE))
+
+    def test_run_post_requires_csrf_token_and_same_origin(self):
+        import http.client
+        import threading
+        from main_street import make_server
+        server, _label, token = make_server(True, 0)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def post(body, headers=None):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                conn.request("POST", "/run", body=body,
+                             headers={"Content-Type": "application/x-www-form-urlencoded",
+                                      **(headers or {})})
+                resp = conn.getresponse(); resp.read(); conn.close()
+                return resp.status
+            self.assertEqual(post(""), 403)
+            self.assertEqual(post("csrf_token=wrong"), 403)
+            self.assertEqual(post(f"csrf_token={token}",
+                                  {"Origin": "http://evil.example"}), 403)
+            self.assertEqual(post(f"csrf_token={token}",
+                                  {"Origin": f"http://127.0.0.1:{port}"}), 200)
+        finally:
+            server.shutdown(); server.server_close()

@@ -15,9 +15,12 @@ import html
 import json
 import os
 import re
+import secrets
 import sys
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -124,6 +127,12 @@ SAFETY_PATTERNS = [
     r"vent[^.?!]{0,20}(?:blocked|clogged)[^.?!]{0,60}\bhot\b",
     r"\bhot\b[^.?!]{0,60}(?:blocked|clogged)\s+(?:dryer\s+)?vent",
     r"\bhot\b[^.?!]{0,60}vent[^.?!]{0,20}(?:blocked|clogged)",
+    # Hardening review: symptoms and jolt phrasings customers actually use.
+    r"\bjolt(?:ed|s)?\b",
+    r"\b(?:dizzy|dizziness|lightheaded|light-headed|nauseous|nausea|headache|faint)\b[^.?!]{0,60}\b(?:furnace|gas|carbon monoxide|leak\w*|dryer|water heater)\b",
+    r"\b(?:furnace|gas|carbon monoxide|leak\w*|dryer|water heater)\b[^.?!]{0,60}\b(?:dizzy|dizziness|lightheaded|light-headed|nauseous|nausea|headache|faint)\b",
+    r"\b(?:furnace|water heater|gas dryer)\b[^.?!]{0,30}\bleak\w*\b",
+    r"\bleak\w*\b[^.?!]{0,30}\b(?:furnace|water heater|gas dryer)\b",
 ]
 PRICE_PATTERNS = [
     r"\bprice\b", r"\bcost\b", r"\bcharges?\b", r"how much", r"\bquote\b",
@@ -299,7 +308,8 @@ class LocalDevStore:
         digest = hashlib.sha256(content).hexdigest()
         out_dir = APP_DIR / "local_artifacts"
         out_dir.mkdir(exist_ok=True)
-        path = out_dir / f"local-not-meko-{digest[:12]}-{filename}"
+        safe_name = Path(filename).name or "artifact"
+        path = out_dir / f"local-not-meko-{digest[:12]}-{safe_name}"
         path.write_bytes(content)
         return {"content_hash": digest, "store": self.label, "path": str(path)}
 
@@ -974,10 +984,13 @@ class Shop:
             try:
                 raw = json.loads(raw)
             except json.JSONDecodeError:
-                try:
-                    raw = ast.literal_eval(raw)
-                except (ValueError, SyntaxError):
+                if len(raw) > 8192:
                     raw = None
+                else:
+                    try:
+                        raw = ast.literal_eval(raw)
+                    except (ValueError, SyntaxError, RecursionError, MemoryError):
+                        raw = None
         if not isinstance(raw, dict):
             return None
         provenance = raw
@@ -1162,7 +1175,7 @@ class Shop:
                 "authority": "owner approval required"}
 
     def owner_decide(self, item_id: str, approve: bool,
-                     caller: str = "owner-agent") -> dict[str, Any]:
+                     caller: str) -> dict[str, Any]:
         if caller != "owner-agent":
             raise PermissionError(
                 f"owner_decide caller {caller!r} is not owner-agent; decision refused")
@@ -1271,7 +1284,7 @@ def run_demo(store: ContextStore, emit: Callable[[str], None] = print) -> dict[s
                                           "Set washer drain service call at a flat synthetic rate")
     steps.append(("5 consequential price change proposed: owner gate blocks", proposal))
     steps.append(("6 owner approves: only now applied and written to memory",
-                  shop.owner_decide(proposal["id"], approve=True)))
+                  shop.owner_decide(proposal["id"], approve=True, caller="owner-agent")))
     artifact = shop.export_traces()
     steps.append(("7 decision traces exported as artifact, round trip verified", artifact))
     for title, result in steps:
@@ -1304,7 +1317,7 @@ def run_demo(store: ContextStore, emit: Callable[[str], None] = print) -> dict[s
             "repeat_reused": True}
 
 def render_page(store_label: str, result: dict[str, Any] | None = None,
-                error: str | None = None) -> str:
+                error: str | None = None, csrf_token: str = "") -> str:
     esc = html.escape
     body = [f"<h1>Main Street Call Support Memory</h1>",
             f"<p>ContextCon theme: Never Solve It Twice. Store: <strong>{esc(store_label)}</strong>. "
@@ -1312,7 +1325,9 @@ def render_page(store_label: str, result: dict[str, Any] | None = None,
             "<p><strong>Receptionist</strong> captures only. <strong>Support</strong> searches "
             "memory before solving. <strong>Owner</strong> approves price, booking, policy, "
             "and safety escalation.</p>",
-            '<form method="post" action="/run"><button type="submit">Run demo</button></form>']
+            '<form method="post" action="/run">'
+            f'<input type="hidden" name="csrf_token" value="{esc(csrf_token)}">'
+            '<button type="submit">Run demo</button></form>']
     if error:
         body.append(f"<section><h2>Run failed loud</h2><p>{esc(error)}</p></section>")
     if result:
@@ -1353,24 +1368,56 @@ def render_page(store_label: str, result: dict[str, Any] | None = None,
             + "".join(body) + "</body></html>")
 
 
-def serve(local_dev: bool, port: int) -> int:
+def make_server(local_dev: bool, port: int):
     def make_store() -> ContextStore:
         return LocalDevStore(load_seed()) if local_dev else MekoStore()
     label = make_store().label  # fails loud at startup if live key missing
+    csrf_token = secrets.token_urlsafe(32)
+    run_lock = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
-            self._send(render_page(label))
+            self._send(render_page(label, csrf_token=csrf_token))
 
         def do_POST(self) -> None:
             if self.path != "/run":
                 self.send_error(404)
                 return
+            if not self._origin_ok() or not self._token_ok():
+                self.send_error(403, "CSRF check failed")
+                return
             try:
-                result = run_demo(make_store(), emit=lambda _line: None)
-                self._send(render_page(label, result=result))
+                with run_lock:
+                    result = run_demo(make_store(), emit=lambda _line: None)
+                self._send(render_page(label, result=result, csrf_token=csrf_token))
             except Exception as exc:  # fail loud on the page, no silent fallback
-                self._send(render_page(label, error=f"{type(exc).__name__}: {exc}"))
+                self._send(render_page(label, error=f"{type(exc).__name__}: {exc}",
+                                       csrf_token=csrf_token))
+
+        def _origin_ok(self) -> bool:
+            actual_port = self.server.server_address[1]
+            allowed = {f"127.0.0.1:{actual_port}", f"localhost:{actual_port}"}
+            host = self.headers.get("Host")
+            if host is not None and host not in allowed:
+                return False
+            for header in ("Origin", "Referer"):
+                value = self.headers.get(header)
+                if value:
+                    parsed = urllib.parse.urlparse(value)
+                    if parsed.netloc not in allowed:
+                        return False
+            return True
+
+        def _token_ok(self) -> bool:
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return False
+            if length < 0 or length > 4096:
+                return False
+            body = self.rfile.read(length).decode("utf-8", "replace")
+            supplied = urllib.parse.parse_qs(body).get("csrf_token", [""])[0]
+            return secrets.compare_digest(supplied, csrf_token)
 
         def _send(self, page: str) -> None:
             data = page.encode()
@@ -1384,6 +1431,11 @@ def serve(local_dev: bool, port: int) -> int:
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    return server, label, csrf_token
+
+
+def serve(local_dev: bool, port: int) -> int:
+    server, label, _token = make_server(local_dev, port)
     print(f"Serving on http://127.0.0.1:{port} store={label}")
     server.serve_forever()
     return 0
