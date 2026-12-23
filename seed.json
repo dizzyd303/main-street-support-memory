@@ -1,12 +1,12 @@
 {
   "customers": [
     {
-      "equipment": "front-load washer",
+      "equipment": "washer",
       "id": "synthetic-customer-a",
       "label": "Synthetic Customer A"
     },
     {
-      "equipment": "front-load washer",
+      "equipment": "washer",
       "id": "synthetic-customer-b",
       "label": "Synthetic Customer B"
     }
@@ -18,31 +18,65 @@
       "equipment": "washer",
       "fix": "Power off, check the drain pump filter for a trapped coin or sock, clear it, then run a drain-only cycle to verify.",
       "issue_key": "washer-drain-hum",
-      "match_terms": [
-        "washer",
-        "drain",
-        "humming",
-        "standing water"
-      ],
       "required_symptom_groups": 2,
       "safety": "Unplug the washer before opening the filter housing.",
       "symptom_groups": [
-        [
-          "drain"
-        ],
-        [
-          "humming"
-        ],
-        [
-          "standing water",
-          "water drum",
-          "water washer"
-        ]
-      ],
-      "symptom_terms": [
-        "drain",
-        "humming",
-        "standing water"
+        {
+          "alternatives": [
+            {
+              "aliases": [
+                "drain",
+                "empty",
+                "clogged",
+                "drain slowly",
+                "stopped draining",
+                "not draining",
+                "won't drain",
+                "will not drain"
+              ],
+              "polarity": "affirmed",
+              "symptom": "drain_failure"
+            }
+          ],
+          "role": "primary"
+        },
+        {
+          "alternatives": [
+            {
+              "aliases": [
+                "humming",
+                "hum",
+                "buzzing",
+                "droning",
+                "noise"
+              ],
+              "polarity": "affirmed",
+              "symptom": "hum"
+            }
+          ],
+          "role": "primary"
+        },
+        {
+          "alternatives": [
+            {
+              "aliases": [
+                "standing water",
+                "water sitting",
+                "water stands",
+                "water remains",
+                "water in the drum",
+                "water in the tub",
+                "tub full",
+                "full of water",
+                "water just sits",
+                "water sits"
+              ],
+              "polarity": "affirmed",
+              "symptom": "standing_water"
+            }
+          ],
+          "role": "primary"
+        }
       ]
     }
   ],
@@ -51,7 +85,6 @@
       "canonical_issue": "dryer runs but produces no heat",
       "equipment": "dryer",
       "fix": "Check the thermal fuse for continuity before replacing the heating element.",
-      "issue": "Dryer runs but produces no heat",
       "issue_key": "dryer-no-heat",
       "provenance": {
         "issue_key": "dryer-no-heat",
@@ -64,19 +97,46 @@
       "safety": "Unplug the dryer before testing components.",
       "source_agent": "support-agent",
       "symptom_groups": [
-        [
-          "runs"
-        ],
-        [
-          "no heat"
-        ]
-      ],
-      "symptom_terms": [
-        "runs",
-        "no heat"
+        {
+          "alternatives": [
+            {
+              "aliases": [
+                "runs",
+                "running",
+                "full cycle",
+                "cycle"
+              ],
+              "polarity": "affirmed",
+              "symptom": "runs"
+            }
+          ],
+          "role": "context"
+        },
+        {
+          "alternatives": [
+            {
+              "aliases": [
+                "heat",
+                "heating",
+                "heats"
+              ],
+              "polarity": "negated",
+              "symptom": "heat"
+            },
+            {
+              "aliases": [
+                "cold"
+              ],
+              "polarity": "affirmed",
+              "symptom": "cold"
+            }
+          ],
+          "role": "primary"
+        }
       ]
     }
   ],
+  "schema_version": 2,
   "shop": {
     "name": "Young Family Repair (synthetic)",
     "policies": [

@@ -143,16 +143,26 @@ local-dev web UI (`--local-dev serve`, synthetic shop, NOT MEKO):
 
 Contract layer first, regex at the edge only:
 
-- Typed schemas (dataclasses, validated fail-loud): `Issue`, `Intent`
-  (safety/refund/price/booking/support/unknown, operation, entities,
-  requires-owner), `SafetyClassification` (hazard type, appliance,
-  polarity, evidence span, action), `Policy` (policy ID, type, action,
-  authorization, status, version), and `MemoryIdentity`.
-- Regex extracts candidate fields from raw customer text into those
-  contracts. Decision code consumes the contract plus declared rule
-  tables (`SAFETY_DECISION_RULES`, `INTENT_DECISION_RULES`,
-  `POLICY_DECISION_RULES`), never raw text. Unknown safety or intent
-  fails toward owner escalation.
+- Typed schemas (dataclasses, validated fail-loud): `Issue` with
+  structured `SymptomGroup`/`SymptomAlternative` contracts, discriminated
+  `Intent` (kind/operation combinations validated, typed
+  `IntentEntities`, owner requirement derived and checked),
+  `SafetyClassification` (basis, polarity, original-text evidence spans),
+  `SymptomObservation` (symptom, polarity, equipment, evidence span),
+  `Policy`, and `MemoryIdentity`.
+- Safety defaults to unknown/escalate. Safe requires explicit validated
+  evidence: a negated hazard, a validated benign relation, or a known
+  symptom. Unrecognized residual anomaly or uncertainty escalates with
+  no repair instruction and no memory save, even beside known symptoms.
+  Evidence spans cite original text offsets; synthetic spans are refused.
+- Support intent requires positive evidence: a catalog symptom match or
+  a known appliance condition. Any other non-empty request is unknown
+  and routes to the owner, including unrecognized consequential asks
+  such as reimbursement and delete-my-data.
+- Symptom polarity is preserved for first-solve and reuse through one
+  typed observation gate. A contradictory observation defeats its group:
+  a dryer that is not cold and heats fine does not reuse the no-heat fix.
+  There are no issue-key exceptions.
 - Refund authorization comes from the structured `Policy` in
   `seed.json`. Knowledge-base hits are supporting evidence only;
   retrieved prose, including negated prose, cannot flip the decision.
@@ -161,12 +171,21 @@ Contract layer first, regex at the edge only:
   text is presentation only. Canonical provenance is JSON; a capped
   Python-literal read path remains only because live Meko returned
   provenance as a string repr, and new writes carry canonical fields.
-- `seed.json` is schema-validated at startup (customers, equipment,
-  playbook, symptom groups, prior fixes, policies); an invalid field
-  fails loud by name. Meko responses are checked against explicit
-  per-operation contracts; a missing required field is a contract
-  violation, and a locally computed hash is never presented as a
-  server hash.
+- Owner approval never promotes raw customer text. Unknown, clarification,
+  and safety items acknowledge or reject with no shared-memory write.
+  An owner may resolve an unknown escalation with a validated structured
+  taught fix (`taught_fix` Issue contract); only canonical catalog text
+  is stored and promoted, and a repeat message reuses it. Structured
+  consequential decisions store a canonical decision summary, not the
+  raw ask. Promotion is marked promoted only on a confirmed success
+  result; false or malformed promotion results fail loud as
+  `promotion_failed`.
+- `seed.json` is strict schema version 2, validated at startup with exact
+  keys and real types: no silent defaults, no coercion, numeric symptom
+  phrases fail by field name. Meko responses are checked against typed
+  per-operation schemas; `ok`/`stored`/`promoted` false, malformed ID
+  types, and missing success fields are contract violations, and a
+  locally computed hash is never presented as a server hash.
 - `main_street.py`: contract layer, agents, traces, owner gate,
   `ContextStore` interface, `LocalDevStore` (explicit `--local-dev`
   only), `MekoStore` (live MCP). The `ContextStore` protocol is the
@@ -176,5 +195,6 @@ Contract layer first, regex at the edge only:
 - `tests/test_main_street.py`: reuse, paraphrase, safety, poisoning
   refusal, owner queue path, price/booking patterns, search integrity,
   Meko tool shapes with fake transport, knowledge and artifact flows,
-  and contract-layer tests (schema validation, negated policy prose,
-  metadata identity, Meko contract violations).
+  contract-layer tests, and adversarial round-2 tests (unknown defaults,
+  symptom polarity, strict seed, Meko truth, raw-text promotion refusal,
+  owner-taught structured fix).

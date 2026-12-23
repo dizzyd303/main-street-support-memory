@@ -59,24 +59,46 @@ class ContractError(ValueError):
     """A typed contract or seed schema violation. Fail loud, never guess."""
 
 
+KNOWN_EQUIPMENT = frozenset({
+    "washer", "dryer", "refrigerator", "dishwasher", "oven",
+    "water_heater", "furnace", "air_conditioner",
+})
+KNOWN_AGENTS = frozenset({"support-agent", "owner-agent", "receptionist-agent"})
+
+
 def _require_str(value: Any, field_name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ContractError(f"{field_name} must be a non-empty string")
     return value
 
 
+def _require_exact_keys(raw: dict[str, Any], expected: set[str], where: str) -> None:
+    keys = set(raw)
+    if keys != expected:
+        missing = sorted(expected - keys)
+        extra = sorted(keys - expected)
+        raise ContractError(
+            f"{where} schema keys mismatch: missing={missing} extra={extra}")
+
+
 @dataclass(frozen=True)
 class EvidenceSpan:
+    """An excerpt of the original customer text. Synthetic spans and
+    offset-free evidence are contract violations."""
+
     text: str
-    start: int | None = None
-    end: int | None = None
+    start: int
+    end: int
 
     def __post_init__(self) -> None:
         _require_str(self.text, "evidence.text")
-        if (self.start is None) != (self.end is None):
-            raise ContractError("evidence.start and evidence.end must be set together")
-        if self.start is not None and not (0 <= self.start < (self.end or 0)):
+        if (not isinstance(self.start, int) or isinstance(self.start, bool)
+                or not isinstance(self.end, int) or isinstance(self.end, bool)):
+            raise ContractError("evidence.start and evidence.end must be integers")
+        if not (0 <= self.start < self.end):
             raise ContractError("evidence span must satisfy 0 <= start < end")
+        if self.end - self.start != len(self.text):
+            raise ContractError("evidence span length must match excerpt length")
 
 
 @dataclass(frozen=True)
@@ -87,38 +109,199 @@ class SafetyClassification:
     polarity: str  # affirmed | negated | unknown
     evidence: tuple[EvidenceSpan, ...]
     action: str  # escalate | proceed
+    basis: str  # hazard_evidence | explicit_negation | validated_benign |
+    #             known_symptom | uncertainty | unrecognized_residual
 
     def __post_init__(self) -> None:
         if self.classification not in ("hazard", "safe", "unknown"):
             raise ContractError(f"safety.classification invalid: {self.classification!r}")
         _require_str(self.hazard_type, "safety.hazard_type")
+        if self.appliance is not None and self.appliance not in KNOWN_EQUIPMENT:
+            raise ContractError(f"safety.appliance invalid: {self.appliance!r}")
         if self.polarity not in ("affirmed", "negated", "unknown"):
             raise ContractError(f"safety.polarity invalid: {self.polarity!r}")
         if self.action not in ("escalate", "proceed"):
             raise ContractError(f"safety.action invalid: {self.action!r}")
+        if not isinstance(self.evidence, tuple) or any(
+                not isinstance(span, EvidenceSpan) for span in self.evidence):
+            raise ContractError("safety.evidence must contain original-text spans")
+        if self.classification in ("hazard", "safe") and not self.evidence:
+            raise ContractError("hazard/safe safety classification requires evidence")
+        allowed_basis = {
+            "hazard": {"hazard_evidence"},
+            "safe": {"explicit_negation", "validated_benign", "known_symptom"},
+            "unknown": {"uncertainty", "unrecognized_residual"},
+        }
+        if self.basis not in allowed_basis[self.classification]:
+            raise ContractError(
+                f"safety.basis {self.basis!r} cannot justify {self.classification!r}")
         if self.classification in ("hazard", "unknown") and self.action != "escalate":
             raise ContractError("hazard/unknown safety classification must escalate")
         if self.classification == "safe" and self.action != "proceed":
             raise ContractError("safe safety classification must proceed")
+        if self.classification == "hazard" and self.polarity != "affirmed":
+            raise ContractError("hazard safety classification must be affirmed")
+        if self.classification == "unknown" and self.polarity != "unknown":
+            raise ContractError("unknown safety classification polarity must be unknown")
+
+
+@dataclass(frozen=True)
+class SymptomObservation:
+    """One observed symptom proposition, with polarity preserved."""
+
+    symptom: str
+    polarity: str  # affirmed | negated
+    equipment: str
+    evidence: EvidenceSpan
+
+    def __post_init__(self) -> None:
+        _require_str(self.symptom, "symptom.symptom")
+        if not re.fullmatch(r"[a-z0-9]+(?:_[a-z0-9]+)*", self.symptom):
+            raise ContractError(f"symptom.symptom invalid: {self.symptom!r}")
+        if self.polarity not in ("affirmed", "negated"):
+            raise ContractError(f"symptom.polarity invalid: {self.polarity!r}")
+        if self.equipment not in KNOWN_EQUIPMENT:
+            raise ContractError(f"symptom.equipment invalid: {self.equipment!r}")
+        if not isinstance(self.evidence, EvidenceSpan):
+            raise ContractError("symptom.evidence must be an EvidenceSpan")
+
+
+@dataclass(frozen=True)
+class SymptomAlternative:
+    symptom: str
+    polarity: str
+    aliases: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        _require_str(self.symptom, "symptom_alternative.symptom")
+        if not re.fullmatch(r"[a-z0-9]+(?:_[a-z0-9]+)*", self.symptom):
+            raise ContractError(
+                f"symptom_alternative.symptom invalid: {self.symptom!r}")
+        if self.polarity not in ("affirmed", "negated"):
+            raise ContractError(
+                f"symptom_alternative.polarity invalid: {self.polarity!r}")
+        if (not isinstance(self.aliases, tuple) or not self.aliases
+                or any(not isinstance(alias, str) or not alias.strip()
+                       for alias in self.aliases)):
+            raise ContractError(
+                "symptom_alternative.aliases must be non-empty strings")
+
+
+@dataclass(frozen=True)
+class SymptomGroup:
+    role: str  # primary | context
+    alternatives: tuple[SymptomAlternative, ...]
+
+    def __post_init__(self) -> None:
+        if self.role not in ("primary", "context"):
+            raise ContractError(f"symptom_group.role invalid: {self.role!r}")
+        if (not isinstance(self.alternatives, tuple) or not self.alternatives
+                or any(not isinstance(alt, SymptomAlternative)
+                       for alt in self.alternatives)):
+            raise ContractError(
+                "symptom_group.alternatives must be SymptomAlternative values")
+
+
+@dataclass(frozen=True)
+class IntentEntities:
+    equipment: str | None = None
+    equipments: tuple[str, ...] = ()
+    date: str | None = None
+    time: str | None = None
+    issue_key: str | None = None
+    symptom_observations: tuple[SymptomObservation, ...] = ()
+    support_basis: str | None = None
+    unknown_reason: str | None = None
+    hazard_type: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.equipment is not None and self.equipment not in KNOWN_EQUIPMENT:
+            raise ContractError(f"intent.entities.equipment invalid: {self.equipment!r}")
+        if (not isinstance(self.equipments, tuple)
+                or any(item not in KNOWN_EQUIPMENT for item in self.equipments)
+                or len(set(self.equipments)) != len(self.equipments)):
+            raise ContractError("intent.entities.equipments must be unique known equipment")
+        if self.equipment is not None and self.equipments != (self.equipment,):
+            raise ContractError("intent.entities.equipment must match equipments")
+        if self.date is not None and self.date not in (
+                "monday", "tuesday", "wednesday", "thursday", "friday",
+                "saturday", "sunday", "tomorrow", "today"):
+            raise ContractError(f"intent.entities.date invalid: {self.date!r}")
+        if self.time is not None and not re.fullmatch(
+                r"(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)|morning|afternoon|evening)",
+                self.time):
+            raise ContractError(f"intent.entities.time invalid: {self.time!r}")
+        if self.issue_key is not None:
+            _require_str(self.issue_key, "intent.entities.issue_key")
+            if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", self.issue_key):
+                raise ContractError("intent.entities.issue_key invalid")
+        if (not isinstance(self.symptom_observations, tuple)
+                or any(not isinstance(obs, SymptomObservation)
+                       for obs in self.symptom_observations)):
+            raise ContractError(
+                "intent.entities.symptom_observations must be SymptomObservation values")
+        if self.support_basis is not None and self.support_basis not in (
+                "playbook_match", "known_condition"):
+            raise ContractError("intent.entities.support_basis invalid")
+        if self.unknown_reason is not None:
+            _require_str(self.unknown_reason, "intent.entities.unknown_reason")
+        if self.hazard_type is not None:
+            _require_str(self.hazard_type, "intent.entities.hazard_type")
+
+
+INTENT_OPERATIONS = {
+    "safety": {"escalate"},
+    "refund": {"issue_refund"},
+    "price": {"quote"},
+    "booking": {"create"},
+    "price_booking": {"quote_and_book"},
+    "support": {"diagnose"},
+    "unknown": {"clarify"},
+}
+INTENT_REQUIRES_OWNER = {
+    "safety": True, "refund": True, "price": True, "booking": True,
+    "price_booking": True, "support": False, "unknown": True,
+}
 
 
 @dataclass(frozen=True)
 class Intent:
-    kind: str  # safety | refund | price | booking | price_booking | support | unknown
+    kind: str
     operation: str
-    entities: dict[str, Any] = field(default_factory=dict)
-    requires_owner: bool = False
+    entities: IntentEntities = field(default_factory=IntentEntities)
+    requires_owner: bool | None = None
 
     def __post_init__(self) -> None:
-        if self.kind not in ("safety", "refund", "price", "booking",
-                             "price_booking", "support", "unknown"):
+        if self.kind not in INTENT_OPERATIONS:
             raise ContractError(f"intent.kind invalid: {self.kind!r}")
-        _require_str(self.operation, "intent.operation")
-        if not isinstance(self.entities, dict):
-            raise ContractError("intent.entities must be an object")
-        if self.kind in ("safety", "refund", "price", "booking",
-                         "price_booking", "unknown") and not self.requires_owner:
-            raise ContractError(f"intent {self.kind} must require owner")
+        if self.operation not in INTENT_OPERATIONS[self.kind]:
+            raise ContractError(
+                f"intent.operation {self.operation!r} invalid for kind {self.kind!r}")
+        if not isinstance(self.entities, IntentEntities):
+            raise ContractError("intent.entities must be IntentEntities")
+        derived = INTENT_REQUIRES_OWNER[self.kind]
+        if self.requires_owner is None:
+            object.__setattr__(self, "requires_owner", derived)
+        elif not isinstance(self.requires_owner, bool) or self.requires_owner != derived:
+            raise ContractError(
+                f"intent.requires_owner must be derived value {derived} for {self.kind}")
+        if self.kind == "support":
+            if self.entities.support_basis is None:
+                raise ContractError("support intent requires positive support evidence")
+            if self.entities.support_basis == "playbook_match" and not (
+                    self.entities.issue_key
+                    and self.entities.symptom_observations):
+                raise ContractError(
+                    "playbook support intent requires issue_key and observations")
+            if self.entities.support_basis == "known_condition" and not (
+                    self.entities.equipment
+                    and self.entities.symptom_observations):
+                raise ContractError(
+                    "known-condition support intent requires equipment and observations")
+        if self.kind == "unknown" and not self.entities.unknown_reason:
+            raise ContractError("unknown intent requires unknown_reason")
+        if self.kind == "safety" and not self.entities.hazard_type:
+            raise ContractError("safety intent requires hazard_type")
 
 
 @dataclass(frozen=True)
@@ -128,7 +311,7 @@ class Issue:
     canonical_issue: str
     fix: str
     safety: str
-    symptom_groups: tuple[tuple[str, ...], ...]
+    symptom_groups: tuple[SymptomGroup, ...]
     required_symptom_groups: int
     source_agent: str | None = None
 
@@ -136,17 +319,24 @@ class Issue:
         _require_str(self.issue_key, "issue.issue_key")
         if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", self.issue_key):
             raise ContractError(f"issue.issue_key invalid: {self.issue_key!r}")
-        _require_str(self.equipment, "issue.equipment")
+        if self.equipment not in KNOWN_EQUIPMENT:
+            raise ContractError(f"issue.equipment invalid: {self.equipment!r}")
         _require_str(self.canonical_issue, "issue.canonical_issue")
         _require_str(self.fix, "issue.fix")
         _require_str(self.safety, "issue.safety")
-        if not self.symptom_groups or any(not g or any(not str(x).strip() for x in g)
-                                           for g in self.symptom_groups):
-            raise ContractError("issue.symptom_groups must be non-empty groups of phrases")
+        if (not isinstance(self.symptom_groups, tuple) or not self.symptom_groups
+                or any(not isinstance(group, SymptomGroup)
+                       for group in self.symptom_groups)):
+            raise ContractError("issue.symptom_groups must be SymptomGroup values")
+        primary = sum(1 for group in self.symptom_groups if group.role == "primary")
+        if primary < 1:
+            raise ContractError("issue.symptom_groups requires a primary group")
         if not isinstance(self.required_symptom_groups, int) or isinstance(
                 self.required_symptom_groups, bool) or not (
-                1 <= self.required_symptom_groups <= len(self.symptom_groups)):
+                1 <= self.required_symptom_groups <= primary):
             raise ContractError("issue.required_symptom_groups out of range")
+        if self.source_agent is not None and self.source_agent not in KNOWN_AGENTS:
+            raise ContractError(f"issue.source_agent invalid: {self.source_agent!r}")
 
 
 @dataclass(frozen=True)
@@ -155,9 +345,20 @@ class Authorization:
     approval_required: bool
 
     def __post_init__(self) -> None:
-        _require_str(self.required_role, "policy.authorization.required_role")
+        if self.required_role not in ("owner", "support-agent"):
+            raise ContractError(
+                f"policy.authorization.required_role invalid: {self.required_role!r}")
         if not isinstance(self.approval_required, bool):
             raise ContractError("policy.authorization.approval_required must be boolean")
+
+
+POLICY_CONTRACTS = {
+    "refund": ("issue_refund", "owner", True),
+    "price_booking": ("quote_or_book", "owner", True),
+    "support_process": ("solve_issue", "support-agent", False),
+    "memory": ("write_fix", "support-agent", False),
+    "escalation": ("escalate_consequential", "owner", True),
+}
 
 
 @dataclass(frozen=True)
@@ -175,6 +376,13 @@ class Policy:
             _require_str(getattr(self, name), f"policy.{name}")
         if not isinstance(self.authorization, Authorization):
             raise ContractError("policy.authorization must be an Authorization")
+        expected = POLICY_CONTRACTS.get(self.policy_type)
+        if expected is None:
+            raise ContractError(f"policy.policy_type invalid: {self.policy_type!r}")
+        if (self.action, self.authorization.required_role,
+                self.authorization.approval_required) != expected:
+            raise ContractError(
+                f"policy {self.policy_type} action/authorization contract mismatch")
         if self.status not in ("active", "inactive", "draft"):
             raise ContractError(f"policy.status invalid: {self.status!r}")
         if not isinstance(self.version, int) or isinstance(self.version, bool) or self.version < 1:
@@ -184,15 +392,19 @@ class Policy:
     def from_dict(cls, raw: Any, where: str = "policy") -> "Policy":
         if not isinstance(raw, dict):
             raise ContractError(f"{where} must be an object")
-        auth = raw.get("authorization")
+        _require_exact_keys(raw, {"policy_id", "policy_type", "action", "text",
+                                  "authorization", "status", "version"}, where)
+        auth = raw["authorization"]
         if not isinstance(auth, dict):
             raise ContractError(f"{where}.authorization must be an object")
+        _require_exact_keys(auth, {"required_role", "approval_required"},
+                            f"{where}.authorization")
         try:
-            return cls(raw.get("policy_id"), raw.get("policy_type"), raw.get("action"),
-                       raw.get("text"),
-                       Authorization(auth.get("required_role"),
-                                     auth.get("approval_required")),
-                       raw.get("status"), raw.get("version"))
+            return cls(raw["policy_id"], raw["policy_type"], raw["action"],
+                       raw["text"],
+                       Authorization(auth["required_role"],
+                                     auth["approval_required"]),
+                       raw["status"], raw["version"])
         except ContractError as exc:
             raise ContractError(f"{where}: {exc}") from exc
 
@@ -208,7 +420,10 @@ class MemoryIdentity:
         if self.record_type not in ("solved_fix", "prior_fix"):
             raise ContractError(f"memory.record_type invalid: {self.record_type!r}")
         _require_str(self.issue_key, "memory.issue_key")
-        _require_str(self.source_agent, "memory.source_agent")
+        if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", self.issue_key):
+            raise ContractError("memory.issue_key invalid")
+        if self.source_agent not in ("support-agent", "owner-agent"):
+            raise ContractError(f"memory.source_agent invalid: {self.source_agent!r}")
         if self.synthetic is not True:
             raise ContractError("memory.synthetic must be true")
 
@@ -421,50 +636,214 @@ def _equipment(text: str) -> str | None:
     return next(iter(found)) if len(found) == 1 else None
 
 
-def _safety_hit(text: str) -> str | None:
-    lowered = text.lower()
-    # Negated hazards are not hazards: "not leaking", "no smell of gas".
-    # Scrub only the negated phrase so a second real hazard still hits.
-    lowered = re.sub(
-        r"\b(?:not(?!\s+only\b)|no|never|isn'?t|aren'?t|wasn'?t|weren'?t|"
-        r"doesn'?t|don'?t|without)\s+(?:really\s+|actually\s+)?"
-        r"(?:have\s+|had\s+|get\s+|gets\s+|got\s+|see\s+|seen\s+|saw\s+|"
-        r"notice\s+|noticed\s+)?(?:a\s+|any\s+)?"
-        r"(?:gas\s+(?:problem|issue|leak|smell|odor|odour)|"
-        r"(?:smell|odor|odour)\s+(?:like\s+|of\s+)?(?:gas|propane)|"
-        r"leak\w*|jolt\w*|smoke|fire|spark\w*|burning smell)\b",
-        " ", lowered)
-    # Utility bills and ruled-out attribution are not hazards:
-    # "gas bill is high", "headache from work, not the furnace".
-    lowered = re.sub(r"\b(?:gas|electric|propane|utility|power)\s+bill\b",
-                     "bill", lowered)
-    lowered = re.sub(
-        r"\bnot\s+(?:the\s+|a\s+)?"
-        r"(?:furnace|dryer|water heater|oven|stove|range|gas|propane)\b",
-        " ", lowered)
-    # A fuel appliance that is leaking is a hazard before the fuel word
-    # is scrubbed below: "gas furnace is leaking", "gas dryer leaking".
-    fuel_appliance = r"(?:gas|propane)(?:[-\s]powered)?\s+(?:dryer|washer|oven|stove|range|furnace|water heater|grill)"
-    if re.search(rf"\b{fuel_appliance}\b[^.?!]{{0,30}}\bleak\w*\b", lowered) or \
-            re.search(rf"\bleak\w*\b[^.?!]{{0,30}}\b{fuel_appliance}\b", lowered):
-        return "fuel appliance leak"
-    # Fuel/power type alone is not a hazard: "gas water heater rattling",
-    # "gas-powered dryer will not heat", "electric dryer". Keep the
-    # appliance noun so "furnace/water heater leaking" still hits.
-    lowered = re.sub(
-        r"\b(?:gas|propane|electric)(?:[-\s]powered)?\s+"
-        r"(dryer|washer|oven|stove|range|furnace|water heater|grill)\b",
-        r"\1", lowered)
-    lowered = re.sub(
-        r"\b(?:gas|propane|electric)[-\s]powered\b", "appliance", lowered)
-    lowered = re.sub(r"\bburnt\s+out\b", "worn out", lowered)
-    for pattern in SAFETY_PATTERNS:
-        match = re.search(pattern, lowered)
-        if match:
-            return match.group(0)
-    if re.search(r"\bgas\b", lowered):
-        return "gas"
+@dataclass(frozen=True)
+class _Token:
+    text: str
+    normalized: str
+    start: int
+    end: int
+
+
+_NEGATION_CUES = {
+    "no", "not", "never", "without", "isn't", "aren't", "wasn't", "weren't",
+    "doesn't", "don't", "didn't", "won't", "can't", "cannot", "isnt",
+    "doesnt", "dont", "wont", "cant",
+}
+_ANOMALY_TERMS = {
+    "vapor", "vapour", "fume", "fumes", "chemical", "tingling", "tingle",
+    "numb", "numbness", "residue", "hissing", "melting", "melted",
+    "discolored", "discoloured", "swollen", "odor", "odour", "smell",
+    "strange", "weird", "mysterious", "unexplained", "unknown",
+    "unsure", "uncertain",
+}
+_CONDITION_TERMS = {
+    "noise", "loud", "rattling", "rattle", "fan", "light", "leak",
+    "leaking", "stopped", "broken", "error", "vibration", "spin",
+    "spinning", "humming", "buzzing", "droning", "cold", "heat",
+    "heating", "drain", "draining", "clogged", "blocked", "hot",
+}
+
+
+def _tokens(text: str) -> list[_Token]:
+    tokens = []
+    for match in re.finditer(r"[A-Za-z]+(?:'[A-Za-z]+)?|\d+", text):
+        raw = match.group(0).lower()
+        normalized = SYNONYMS.get(raw, raw)
+        normalized = SYNONYMS.get(normalized, _stem(normalized))
+        tokens.append(_Token(raw, normalized, match.start(), match.end()))
+    return tokens
+
+
+def _content_tokens(text: str) -> list[_Token]:
+    return [tok for tok in _tokens(text)
+            if tok.text in _NEGATION_CUES or tok.normalized not in STOPWORDS]
+
+
+def _alias_tokens(alias: str) -> tuple[str, ...]:
+    return tuple(tok.normalized for tok in _content_tokens(alias)
+                 if tok.text not in _NEGATION_CUES)
+
+
+def _clause_break_between(text: str, left: _Token, right: _Token) -> bool:
+    return any(mark in text[left.end:right.start] for mark in ",.;:!? " if mark in ",.;:!?") \
+        or " but " in text[left.end:right.start].lower()
+
+
+def _negation_in_scope(text: str, tokens: list[_Token], start_idx: int,
+                       end_idx: int) -> bool:
+    """Negation cue scoping the matched tokens, clause-local."""
+    matched = tokens[start_idx:end_idx]
+    if any(tok.text in _NEGATION_CUES for tok in matched):
+        return True
+    for idx in range(start_idx - 1, max(-1, start_idx - 6), -1):
+        if _clause_break_between(text, tokens[idx], tokens[idx + 1]):
+            break
+        if tokens[idx].text in _NEGATION_CUES:
+            return True
+    # Forward negation only immediately after a single-token symptom
+    # ("heat not working"); a later cue belongs to its own clause
+    # proposition ("water sits and won't drain" negates drain, not water).
+    if end_idx - start_idx == 1 and end_idx < len(tokens):
+        if tokens[end_idx].text in _NEGATION_CUES and not _clause_break_between(
+                text, tokens[end_idx - 1], tokens[end_idx]):
+            return True
+    return False
+
+
+def observe_symptoms(text: str, entry: Issue) -> tuple[SymptomObservation, ...]:
+    """Extract typed symptom observations for one catalog issue.
+
+    Polarity is part of the observation: "dryer is not cold" observes
+    cold/negated and cannot satisfy a cold/affirmed alternative, while
+    "dryer produces no heat" observes heat/negated. No issue-key
+    exceptions; the same grammar serves first-solve and reuse.
+    """
+    tokens = _content_tokens(text)
+    equipment = _equipment(text) or entry.equipment
+    found: dict[tuple[str, str, int, int], SymptomObservation] = {}
+    for group in entry.symptom_groups:
+        for alternative in group.alternatives:
+            for alias in alternative.aliases:
+                alias_tokens = _alias_tokens(alias)
+                if not alias_tokens:
+                    continue
+                width = len(alias_tokens)
+                for idx in range(0, len(tokens)):
+                    if tokens[idx].normalized != alias_tokens[0]:
+                        continue
+                    positions = [idx]
+                    cursor = idx + 1
+                    for wanted in alias_tokens[1:]:
+                        while cursor < len(tokens) and tokens[cursor].text in _NEGATION_CUES:
+                            cursor += 1
+                        if cursor >= len(tokens) or tokens[cursor].normalized != wanted:
+                            positions = []
+                            break
+                        positions.append(cursor)
+                        cursor += 1
+                    if not positions:
+                        continue
+                    window = [tokens[pos] for pos in positions]
+                    end_idx = positions[-1] + 1
+                    negated = _negation_in_scope(text, tokens, idx, end_idx)
+                    alias_negated = any(
+                        tok.text in _NEGATION_CUES for tok in _tokens(alias))
+                    if alternative.symptom == "drain_failure":
+                        following = [tok.normalized for tok in tokens[end_idx:end_idx + 3]]
+                        if "problem" in following or "issue" in following:
+                            polarity = "negated" if negated else "affirmed"
+                        elif "fine" in following or "work" in following:
+                            polarity = "negated"
+                        else:
+                            # Plain drain context, clogged, stopped, or a
+                            # negated drain function all affirm the failure.
+                            polarity = "affirmed"
+                    elif alias_negated:
+                        polarity = alternative.polarity
+                    else:
+                        polarity = "negated" if negated else "affirmed"
+                    clause_start = max(text.rfind(mark, 0, window[0].start)
+                                       for mark in ",.;:!?") + 1
+                    clause = text[clause_start:window[-1].end].lower()
+                    if (re.search(r"\b(?:room|house|kitchen|garage|basement)\b", clause)
+                            and not _equipments(clause)):
+                        continue
+                    span = EvidenceSpan(text[window[0].start:window[-1].end],
+                                        window[0].start, window[-1].end)
+                    observation = SymptomObservation(
+                        alternative.symptom, polarity, equipment, span)
+                    key = (observation.symptom, observation.polarity,
+                           span.start, span.end)
+                    found[key] = observation
+    # Prefer the longest evidence when aliases overlap on one symptom.
+    observations = sorted(found.values(),
+                          key=lambda obs: (obs.evidence.start,
+                                           -(obs.evidence.end - obs.evidence.start)))
+    kept: list[SymptomObservation] = []
+    for observation in observations:
+        if any(observation.symptom == other.symptom
+               and observation.polarity == other.polarity
+               and other.evidence.start <= observation.evidence.start
+               and observation.evidence.end <= other.evidence.end
+               for other in kept):
+            continue
+        kept.append(observation)
+    return tuple(kept)
+
+
+def _catalog_issues() -> tuple[Issue, ...]:
+    raw = json.loads((APP_DIR / "seed.json").read_text())
+    return tuple(_issue_from_entry(entry, f"seed.{section}[{i}]", section)
+                 for section in ("playbook", "prior_fixes")
+                 for i, entry in enumerate(raw[section]))
+
+
+def _matched_issue(text: str, issues: tuple[Issue, ...] | None = None
+                   ) -> tuple[Issue, tuple[SymptomObservation, ...]] | None:
+    equipment = _equipment(text)
+    for entry in issues or _catalog_issues():
+        if equipment is not None and equipment != entry.equipment:
+            continue
+        observations = observe_symptoms(text, entry)
+        if any(obs.symptom == alt.symptom and obs.polarity != alt.polarity
+               and obs.equipment == entry.equipment
+               for group in entry.symptom_groups if group.role == "primary"
+               for alt in group.alternatives for obs in observations):
+            continue
+        matched_primary = 0
+        for group in entry.symptom_groups:
+            if group.role != "primary":
+                continue
+            satisfied = any(
+                obs.symptom == alt.symptom and obs.polarity == alt.polarity
+                and obs.equipment == entry.equipment
+                for alt in group.alternatives for obs in observations)
+            contradicted = any(
+                obs.symptom == alt.symptom and obs.polarity != alt.polarity
+                and obs.equipment == entry.equipment
+                for alt in group.alternatives for obs in observations)
+            # A contradictory observation ("heats fine" against a
+            # no-heat fix, "not cold" against cold) defeats the group.
+            if satisfied and not contradicted:
+                matched_primary += 1
+        if matched_primary >= entry.required_symptom_groups:
+            return entry, observations
     return None
+
+
+def _known_condition_observations(text: str) -> tuple[SymptomObservation, ...]:
+    equipment = _equipment(text)
+    if equipment is None:
+        return ()
+    tokens = _content_tokens(text)
+    observations = []
+    for idx, tok in enumerate(tokens):
+        if tok.text in _CONDITION_TERMS or tok.normalized in _CONDITION_TERMS:
+            negated = _negation_in_scope(text, tokens, idx, idx + 1)
+            observations.append(SymptomObservation(
+                "appliance_condition", "negated" if negated else "affirmed",
+                equipment, EvidenceSpan(text[tok.start:tok.end], tok.start, tok.end)))
+    return tuple(observations)
 
 
 def _asks_price_or_booking(text: str) -> tuple[bool, bool]:
@@ -476,11 +855,21 @@ def _asks_price_or_booking(text: str) -> tuple[bool, bool]:
 
 
 # --- Contract extraction at the edge -------------------------------------
-# Regex lives here and in the pattern lists above: bounded lexical
-# extraction into typed contracts. Decision code below consumes
-# SafetyClassification / Intent / Policy, never raw customer text.
+# Lexical extraction fills typed contracts. Decision code consumes
+# SafetyClassification / Intent / Policy, never raw customer text. Safety
+# is unknown by default: "safe" requires explicit validated evidence
+# (a negated hazard, a validated benign relation, or a known symptom),
+# and unrecognized residual anomaly/uncertainty escalates.
 
-_UNKNOWN_SAFETY = re.compile(
+_NEGATED_HAZARD = re.compile(
+    r"\b(?:not(?!\s+only\b)|no|never|isn'?t|aren'?t|wasn'?t|weren'?t|"
+    r"doesn'?t|don'?t|without)\s+(?:really\s+|actually\s+)?"
+    r"(?:have\s+|had\s+|get\s+|gets\s+|got\s+|see\s+|seen\s+|saw\s+|"
+    r"notice\s+|noticed\s+)?(?:a\s+|any\s+)?"
+    r"(?:gas\s+(?:problem|issue|leak|smell|odor|odour)|"
+    r"(?:smell|odor|odour)\s+(?:like\s+|of\s+)?(?:gas|propane)|"
+    r"leak\w*|jolt\w*|smoke|fire|spark\w*|burning smell)\b")
+_UNCERTAINTY = re.compile(
     r"\b(?:is it safe|not sure (?:if )?(?:it'?s )?safe|unsafe|dangerous|"
     r"hazard\w*|could (?:this|it) hurt|should i unplug)\b")
 _HAZARD_TYPES = (
@@ -492,62 +881,240 @@ _HAZARD_TYPES = (
 )
 
 
-def classify_safety(text: str) -> SafetyClassification:
-    """Extract a typed safety classification from raw text (edge only)."""
+def _span(text: str, match: re.Match[str]) -> EvidenceSpan:
+    return EvidenceSpan(text[match.start():match.end()], match.start(), match.end())
+
+
+def _benign_spans(text: str) -> tuple[list[EvidenceSpan], list[tuple[int, int]], list[EvidenceSpan]]:
+    """Validated benign relations plus offset-preserving mask ranges.
+
+    Returns (benign evidence, mask ranges, explicit-negation evidence).
+    Masking replaces characters with spaces at the same offsets, so
+    hazard evidence spans always cite the original text.
+    """
+    lowered = text.lower()
+    benign: list[EvidenceSpan] = []
+    masks: list[tuple[int, int]] = []
+    negations: list[EvidenceSpan] = []
+    for match in _NEGATED_HAZARD.finditer(lowered):
+        span = _span(text, match)
+        negations.append(span)
+        masks.append((match.start(), match.end()))
+    # Utility bill relation: mask only the fuel word, keep the bill.
+    for match in re.finditer(r"\b(gas|electric|propane|utility|power)\s+bill\b", lowered):
+        benign.append(_span(text, match))
+        masks.append((match.start(1), match.end(1)))
+    # Ruled-out attribution: "headache from work, not the furnace".
+    for match in re.finditer(
+            r"\bnot\s+(?:the\s+|a\s+)?"
+            r"(?:furnace|dryer|water heater|oven|stove|range|gas|propane)\b", lowered):
+        benign.append(_span(text, match))
+        masks.append((match.start(), match.end()))
+    # Fuel/power type relation: mask only the fuel word so a leaking
+    # furnace/water heater still hits on the appliance noun.
+    for match in re.finditer(
+            r"\b(gas|propane|electric)(?:[-\s]powered)?\s+"
+            r"(?:dryer|washer|oven|stove|range|furnace|water heater|grill)\b", lowered):
+        if re.search(r"\bleak\w*\b", lowered[match.end():match.end() + 40]):
+            continue
+        benign.append(_span(text, match))
+        masks.append((match.start(1), match.end(1)))
+    for match in re.finditer(r"\b(?:gas|propane|electric)[-\s]powered\b", lowered):
+        benign.append(_span(text, match))
+        masks.append((match.start(), match.end()))
+    for match in re.finditer(r"\bburnt\s+out\b", lowered):
+        benign.append(_span(text, match))
+        masks.append((match.start(), match.start() + 5))
+    for match in re.finditer(r"\bpropane\s+grill\b[^.?!]{0,30}\bout of fuel\b", lowered):
+        benign.append(_span(text, match))
+        masks.append((match.start(), match.end()))
+    # Mechanical/attributed relations already established as benign:
+    # jolt on spin-up, headache attributed to loudness, faint humming.
+    for pattern in (r"\bjolt\w*\b[^.?!]{0,30}\bspun\b",
+                    r"\bheadache\b[^.?!]{0,60}\bloud\b",
+                    r"\bfaint\b[^.?!]{0,20}\bhumming\b"):
+        for match in re.finditer(pattern, lowered):
+            benign.append(_span(text, match))
+    return benign, masks, negations
+
+
+def _masked(text: str, masks: list[tuple[int, int]]) -> str:
+    chars = list(text.lower())
+    for start, end in masks:
+        for idx in range(start, min(end, len(chars))):
+            chars[idx] = " "
+    return "".join(chars)
+
+
+def _hazard_span(text: str, masked: str) -> EvidenceSpan | None:
+    lowered = text.lower()
+    fuel_appliance = (r"(?:gas|propane)(?:[-\s]powered)?\s+"
+                      r"(?:dryer|washer|oven|stove|range|furnace|water heater|grill)")
+    for pattern in (rf"\b{fuel_appliance}\b[^.?!]{{0,30}}\bleak\w*\b",
+                    rf"\bleak\w*\b[^.?!]{{0,30}}\b{fuel_appliance}\b"):
+        match = re.search(pattern, masked)
+        if match:
+            return _span(text, match)
+    for pattern in SAFETY_PATTERNS:
+        match = re.search(pattern, masked)
+        if match:
+            return _span(text, match)
+    match = re.search(r"\bgas\b", masked)
+    return _span(text, match) if match else None
+
+
+
+_HAZARD_TERMS = {
+    "smoking": "fire", "melted": "electrical", "melting": "electrical",
+    "exploded": "fire", "explosion": "fire",
+    "electrocuted": "electrical", "electrocution": "electrical",
+}
+
+
+def _typed_hazard_span(text: str, masked: str) -> EvidenceSpan | None:
+    """Hazard propositions as typed token/relation evidence, with
+    negation polarity preserved. Covers smoking, melted, exploded,
+    electrocuted, and a hot cord/plug/outlet relation."""
+    tokens = _content_tokens(masked)
+    for idx, tok in enumerate(tokens):
+        if tok.text in _HAZARD_TERMS and not _negation_in_scope(
+                masked, tokens, idx, idx + 1):
+            return EvidenceSpan(text[tok.start:tok.end], tok.start, tok.end)
+    for idx, tok in enumerate(tokens):
+        if tok.text != "hot" or _negation_in_scope(masked, tokens, idx, idx + 1):
+            continue
+        for other in tokens[max(0, idx - 3):idx + 4]:
+            if other.text in ("cord", "plug", "outlet", "socket", "wire"):
+                start, end = min(tok.start, other.start), max(tok.end, other.end)
+                return EvidenceSpan(text[start:end], start, end)
+    return None
+
+
+def classify_safety(text: str,
+                    issues: tuple[Issue, ...] | None = None) -> SafetyClassification:
+    """Extract a typed safety classification from raw text (edge only).
+
+    Default is unknown/escalate. Safe requires explicit validated
+    evidence and no unrecognized residual anomaly or uncertainty.
+    """
     appliance = _equipment(text)
-    hit = _safety_hit(text)
-    if hit:
-        lowered = text.lower()
-        start = lowered.find(hit.lower())
-        span = (EvidenceSpan(hit, start, start + len(hit)) if start >= 0
-                else EvidenceSpan(hit))
-        hazard_type = "other"
+    benign, masks, negations = _benign_spans(text)
+    masked = _masked(text, masks)
+    hazard = _typed_hazard_span(text, masked) or _hazard_span(text, masked)
+    if hazard is not None:
+        hazard_type = _HAZARD_TERMS.get(hazard.text.lower(), "other")
         for name, needles in _HAZARD_TYPES:
-            if any(n in hit.lower() for n in needles):
+            if any(needle in hazard.text.lower() for needle in needles):
                 hazard_type = name
                 break
         result = SafetyClassification("hazard", hazard_type, appliance,
-                                      "affirmed", (span,), "escalate")
-    elif _UNKNOWN_SAFETY.search(text.lower()):
-        result = SafetyClassification(
-            "unknown", "unknown", appliance, "unknown",
-            (EvidenceSpan("safety uncertainty stated"),), "escalate")
+                                      "affirmed", (hazard,), "escalate",
+                                      "hazard_evidence")
     else:
-        result = SafetyClassification("safe", "none", appliance, "negated",
-                                      (), "proceed")
+        uncertainty = _UNCERTAINTY.search(masked)
+        residual = None
+        for tok in _tokens(masked):
+            if tok.text in _ANOMALY_TERMS:
+                residual = EvidenceSpan(text[tok.start:tok.end], tok.start, tok.end)
+                break
+        matched = _matched_issue(text, issues)
+        condition = _known_condition_observations(text)
+        if uncertainty is not None:
+            result = SafetyClassification(
+                "unknown", "unknown", appliance, "unknown",
+                (_span(text, uncertainty),), "escalate", "uncertainty")
+        elif residual is not None:
+            result = SafetyClassification(
+                "unknown", "unknown", appliance, "unknown",
+                (residual,), "escalate", "unrecognized_residual")
+        elif matched is not None:
+            evidence = tuple(obs.evidence for obs in matched[1]
+                             if obs.polarity == "affirmed") or (matched[1][0].evidence,)
+            result = SafetyClassification(
+                "safe", "none", appliance or matched[0].equipment,
+                "affirmed", evidence, "proceed", "known_symptom")
+        elif negations:
+            result = SafetyClassification(
+                "safe", "none", appliance, "negated",
+                tuple(negations), "proceed", "explicit_negation")
+        elif benign or condition:
+            evidence = tuple(benign) or tuple(obs.evidence for obs in condition)
+            result = SafetyClassification(
+                "safe", "none", appliance, "affirmed",
+                evidence, "proceed", "validated_benign")
+        else:
+            tokens = _content_tokens(text)
+            if tokens:
+                first = tokens[0]
+                evidence = (EvidenceSpan(text[first.start:first.end],
+                                         first.start, first.end),)
+            else:
+                evidence = (EvidenceSpan(text[:1], 0, 1),) if text else ()
+            result = SafetyClassification(
+                "unknown", "unknown", appliance, "unknown",
+                evidence, "escalate", "unrecognized_residual")
     if safety_action(result) != result.action:
         raise ContractError("safety rule table disagrees with classification")
     return result
 
 
-def parse_intent(text: str) -> Intent:
-    """Extract a typed intent from raw text (edge only)."""
+def parse_intent(text: str,
+                 issues: tuple[Issue, ...] | None = None) -> Intent:
+    """Extract a typed intent from raw text (edge only).
+
+    Support requires positive evidence: a catalog symptom match or a
+    known appliance condition. Any other non-empty request is unknown
+    and routes to the owner, including unrecognized consequential asks.
+    """
     lowered = text.lower().strip()
-    safety = classify_safety(text)
-    entities: dict[str, Any] = {"equipment": _equipment(text),
-                                "equipments": sorted(_equipments(text))}
+    safety = classify_safety(text, issues)
+    equipments = tuple(sorted(_equipments(text)))
+    equipment = equipments[0] if len(equipments) == 1 else None
     day = re.search(r"\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|today)\b", lowered)
     clock = re.search(r"\b(\d{1,2}(?::\d{2})?\s*(?:am|pm)|morning|afternoon|evening)\b", lowered)
-    if day:
-        entities["date"] = day.group(1)
-    if clock:
-        entities["time"] = clock.group(1)
-    if safety.classification in ("hazard", "unknown"):
-        intent = Intent("safety", "escalate", entities, True)
+    matched = _matched_issue(text, issues)
+    condition = _known_condition_observations(text)
+    observations = matched[1] if matched else condition
+    entities = IntentEntities(
+        equipment=equipment, equipments=equipments,
+        date=day.group(1) if day else None,
+        time=clock.group(1) if clock else None,
+        issue_key=matched[0].issue_key if matched else None,
+        symptom_observations=observations,
+        support_basis=("playbook_match" if matched else
+                       "known_condition" if condition else None),
+        hazard_type=safety.hazard_type if safety.classification != "safe" else None)
+    words = {tok.text for tok in _tokens(text)}
+    delete_data = bool(words & {"delete", "erase", "remove", "purge"}) and bool(
+        words & {"data", "account", "records", "information", "history"})
+    unrecognized_consequential = delete_data or bool(
+        words & {"reimbursement", "reimburse", "compensation"})
+    if safety.classification == "hazard":
+        intent = Intent("safety", "escalate", entities)
+    elif unrecognized_consequential:
+        intent = Intent("unknown", "clarify", IntentEntities(
+            equipment=equipment, equipments=equipments,
+            unknown_reason="unrecognized_consequential",
+            hazard_type=entities.hazard_type))
     elif re.search(r"\brefunds?\b|money back", lowered):
-        intent = Intent("refund", "issue_refund", entities, True)
+        intent = Intent("refund", "issue_refund", entities)
     else:
         asks_price, asks_booking = _asks_price_or_booking(text)
         if asks_price and asks_booking:
-            intent = Intent("price_booking", "quote_and_book", entities, True)
+            intent = Intent("price_booking", "quote_and_book", entities)
         elif asks_price:
-            intent = Intent("price", "quote", entities, True)
+            intent = Intent("price", "quote", entities)
         elif asks_booking:
-            intent = Intent("booking", "create", entities, True)
-        elif not lowered or not _terms(text):
-            intent = Intent("unknown", "clarify", entities, True)
+            intent = Intent("booking", "create", entities)
+        elif entities.support_basis is not None:
+            intent = Intent("support", "diagnose", entities)
         else:
-            intent = Intent("support", "diagnose", entities, False)
+            reason = "empty" if not lowered else "unrecognized"
+            unknown_entities = IntentEntities(
+                equipment=equipment, equipments=equipments,
+                date=entities.date, time=entities.time,
+                unknown_reason=reason, hazard_type=entities.hazard_type)
+            intent = Intent("unknown", "clarify", unknown_entities)
     intent_route(intent)  # rule table must cover every kind
     return intent
 
@@ -565,11 +1132,8 @@ class LocalDevStore:
                                        metadata={"policy_id": policy["policy_id"]}))
         for fix in seed["prior_fixes"]:
             provenance = fix["provenance"]
-            if isinstance(provenance, str):
-                provenance = {"synthetic": True, "source_agent": fix["source_agent"],
-                              "issue_key": fix["issue_key"], "note": provenance}
             self.records.append(Record(
-                f"SOLVED FIX [{fix['issue_key']}]: {fix['issue']} -> {fix['fix']}",
+                f"SOLVED FIX [{fix['issue_key']}]: {fix['canonical_issue']} -> {fix['fix']}",
                 "memory", metadata={"provenance": provenance,
                                     "agent_id": fix["source_agent"],
                                     "record_type": "solved_fix",
@@ -794,25 +1358,106 @@ class MekoStore:
         raise ContextStoreError(f"Malformed Meko {tool} result: unexpected shape {str(result)[:500]}")
 
 
+    # Typed per-operation response schemas. Presence is not truth:
+    # ok/stored/promoted/success false, malformed ID types, and wrong
+    # field types are contract violations that fail loud.
+    _OPERATION_SCHEMAS: dict[str, dict[str, Any]] = {
+        "conversation_create": {
+            "fields": {"conversation_id": "id", "id": "id", "ok": "bool"},
+            "success": (("conversation_id",), ("id",))},
+        "memory_add": {
+            "fields": {"id": "id", "memory_id": "id", "results": "memory_results",
+                       "stored": "bool", "ok": "bool", "success": "bool"},
+            "success": (("id",), ("memory_id",), ("results",))},
+        "memory_promote": {
+            "fields": {"promoted": "bool", "inserted_ids": "id_list",
+                       "memory_ids": "id_list", "results": "memory_results",
+                       "ok": "bool", "success": "bool"},
+            "success": (("promoted",), ("inserted_ids",), ("ok",), ("success",),
+                        ("results",))},
+        "conversation_add_message": {
+            "fields": {"ok": "bool", "stored": "bool", "success": "bool",
+                       "id": "id", "message_id": "id", "conversation_id": "id"},
+            "success": (("ok",), ("stored",), ("success",), ("id",),
+                        ("message_id",), ("conversation_id",))},
+        "knowledgebase_upload_document": {
+            "fields": {"already_uploaded": "bool", "upload_url": "str",
+                       "presigned_url": "str", "url": "str", "key": "id",
+                       "document_key": "id", "fields": "str_map",
+                       "ok": "bool", "success": "bool"},
+            "success": (("already_uploaded",), ("upload_url",),
+                        ("presigned_url",), ("url",))},
+        "knowledgebase_document_status": {
+            "fields": {"state": "state", "ok": "bool", "success": "bool"},
+            "success": (("state",),)},
+        "datapack_list item": {
+            "fields": {"datapack_id": "id", "id": "id",
+                       "datapack_name": "str", "name": "str"},
+            "success": (("datapack_id",), ("id",))},
+        "artifact_put": {
+            "fields": {"content_hash": "hash", "hash": "hash",
+                       "ok": "bool", "success": "bool", "stored": "bool"},
+            "success": (("content_hash",), ("hash",))},
+        "artifact_get": {
+            "fields": {"content_base64": "str", "ok": "bool", "success": "bool"},
+            "success": (("content_base64",),)},
+    }
+
     @staticmethod
-    def _contract(payload: Any, operation: str,
-                  required: tuple[str, ...] = (),
-                  one_of: tuple[tuple[str, ...], ...] = ()) -> dict[str, Any]:
-        """Explicit Meko response contract. A missing required field is a
-        contract violation, never a value we manufacture locally."""
+    def _field_type_ok(value: Any, kind: str) -> bool:
+        if kind == "id" or kind == "str":
+            return isinstance(value, str) and bool(value.strip())
+        if kind == "bool":
+            return isinstance(value, bool)
+        if kind == "hash":
+            return isinstance(value, str) and bool(
+                re.fullmatch(r"[0-9a-fA-F]{64}", value))
+        if kind == "state":
+            return value in ("completed", "failed", "abandoned", "oversized",
+                             "awaiting_upload", "indexing")
+        if kind == "id_list":
+            return (isinstance(value, list) and bool(value)
+                    and all(isinstance(item, str) and item.strip()
+                            for item in value))
+        if kind == "memory_results":
+            return (isinstance(value, list) and bool(value)
+                    and all(isinstance(item, dict)
+                            and isinstance(item.get("id"), str)
+                            and bool(item["id"].strip()) for item in value))
+        if kind == "str_map":
+            return (isinstance(value, dict)
+                    and all(isinstance(k, str) and isinstance(v, str)
+                            for k, v in value.items()))
+        return False
+
+    @classmethod
+    def _contract(cls, payload: Any, operation: str) -> dict[str, Any]:
+        schema = cls._OPERATION_SCHEMAS.get(operation)
+        if schema is None:
+            raise ContextStoreError(f"No Meko response schema for {operation}")
         if not isinstance(payload, dict):
             raise ContextStoreError(
                 f"Meko {operation} contract violation: expected object, "
                 f"got {type(payload).__name__}")
-        for name in required:
-            if payload.get(name) in (None, ""):
+        if payload.get("error"):
+            raise ContextStoreError(f"Meko {operation} error: {payload['error']}")
+        for name, kind in schema["fields"].items():
+            if name in payload and payload[name] is not None:
+                if not cls._field_type_ok(payload[name], kind):
+                    raise ContextStoreError(
+                        f"Meko {operation} contract violation: {name} "
+                        f"must be {kind}, got {type(payload[name]).__name__}")
+        for name in ("ok", "stored", "promoted", "success"):
+            if payload.get(name) is False:
                 raise ContextStoreError(
-                    f"Meko {operation} contract violation: missing {name}")
-        for group in one_of:
-            if not any(payload.get(name) not in (None, "") for name in group):
-                raise ContextStoreError(
-                    f"Meko {operation} contract violation: missing one of {group}")
-        return payload
+                    f"Meko {operation} contract violation: {name}=false")
+        for group in schema["success"]:
+            if all(name in payload and payload[name] not in (None, "", False)
+                   for name in group):
+                return payload
+        raise ContextStoreError(
+            f"Meko {operation} contract violation: no successful "
+            f"alternative from {schema['success']}")
 
     def _args(self, arguments: dict[str, Any], datapack: bool = True) -> dict[str, Any]:
         # Passing datapack_id to conversation_create makes the conversation
@@ -831,9 +1476,9 @@ class MekoStore:
                 "title": "Main Street Call Support Memory demo (synthetic)"}, datapack=False))
             payload = self._contract(
                 self._tool_payload(created, "conversation_create"),
-                "conversation_create", one_of=(("conversation_id", "id"),))
+                "conversation_create")
             cid = payload.get("conversation_id") or payload.get("id")
-            self._conversation_ids[agent_id] = str(cid)
+            self._conversation_ids[agent_id] = cid
         return self._conversation_ids[agent_id]
 
     def list_datapacks(self, agent_id: str = "support-agent") -> Any:
@@ -858,6 +1503,10 @@ class MekoStore:
         if not isinstance(payload, dict):
             raise ContextStoreError(
                 f"Malformed Meko context_search result: expected object, got {type(payload).__name__}")
+        for name in ("ok", "stored", "success"):
+            if payload.get(name) is False:
+                raise ContextStoreError(
+                    f"Meko context_search contract violation: {name}=false")
         buckets = payload.get("results")
         if not isinstance(buckets, dict):
             raise ContextStoreError(
@@ -891,12 +1540,17 @@ class MekoStore:
                     f"Malformed Meko context_search {bucket} bucket: expected list")
             for item in items:
                 if isinstance(item, dict):
-                    text = item.get("text") or item.get("content") or item.get("memory") or item.get("chunk_text") or ""
-                    if not text:
+                    text = next((item[name] for name in
+                                 ("text", "content", "memory", "chunk_text")
+                                 if name in item), None)
+                    if not isinstance(text, str) or not text:
                         raise ContextStoreError(
-                            f"Malformed Meko context_search {bucket} item with no text: {str(item)[:300]}")
-                    records.append(Record(str(text), bucket,
-                                          float(item.get("score") or 0), item))
+                            f"Malformed Meko context_search {bucket} item text must be a non-empty string: {str(item)[:300]}")
+                    score = item.get("score", 0)
+                    if not isinstance(score, (int, float)) or isinstance(score, bool):
+                        raise ContextStoreError(
+                            f"Malformed Meko context_search {bucket} item score must be numeric")
+                    records.append(Record(text, bucket, float(score), item))
                 elif isinstance(item, str) and item:
                     records.append(Record(item, bucket))
                 else:
@@ -909,25 +1563,15 @@ class MekoStore:
             "text": text, "agent_id": agent_id,
             "conversation_id": self._ensure_conversation(agent_id),
             "metadata": json.dumps(provenance)}))
-        payload = self._contract(self._tool_payload(result, "memory_add"),
-                                 "memory_add",
-                                 one_of=(("id", "memory_id", "results", "stored", "ok"),))
-        if "results" in payload:
-            results = payload["results"]
-            if not (isinstance(results, list) and results
-                    and isinstance(results[0], dict) and results[0].get("id")):
-                raise ContextStoreError(
-                    "Meko memory_add contract violation: results[0].id missing")
-        return payload
+        return self._contract(self._tool_payload(result, "memory_add"),
+                              "memory_add")
 
     def promote_memory(self, memory_id: str, agent_id: str) -> dict[str, Any]:
         # Promotion is one-way into the datapack shared knowledge layer.
         payload = self._tool_payload(self._call_tool("memory_promote", self._args({
             "conversation_id": self._ensure_conversation(agent_id),
             "memory_ids": [memory_id], "agent_id": agent_id})), "memory_promote")
-        return self._contract(payload, "memory_promote",
-                              one_of=(("promoted", "inserted_ids", "memory_ids",
-                                       "results", "ok"),))
+        return self._contract(payload, "memory_promote")
 
     def add_conversation(self, agent_id: str, user_text: str, agent_text: str,
                          provenance: dict[str, Any], reasoning: str = "",
@@ -949,9 +1593,7 @@ class MekoStore:
                     self.sleep(2 * attempt)
                     continue
                 raise
-            return self._contract(payload, "conversation_add_message",
-                                  one_of=(("ok", "stored", "id", "message_id",
-                                           "conversation_id"),))
+            return self._contract(payload, "conversation_add_message")
         raise ContextStoreError("Meko conversation_add_message failed after retry")
 
     def upload_knowledge(self, filename: str, content: bytes, agent_id: str,
@@ -964,8 +1606,7 @@ class MekoStore:
             "conversation_id": self._ensure_conversation(agent_id)}))
         payload = self._contract(
             self._tool_payload(result, "knowledgebase_upload_document"),
-            "knowledgebase_upload_document",
-            one_of=(("already_uploaded", "upload_url", "presigned_url", "url"),))
+            "knowledgebase_upload_document")
         if payload.get("already_uploaded"):
             return {"already_uploaded": True, "content_hash": digest, "state": "completed", "store": self.label}
         url = payload.get("upload_url") or payload.get("presigned_url") or payload.get("url")
@@ -973,7 +1614,7 @@ class MekoStore:
             raise ContextStoreError("Knowledge upload returned no presigned URL (payload withheld)")
         # S3 presigned POST: form `fields` go as multipart/form-data with
         # the file part last; a raw body POST fails 412.
-        fields = payload.get("fields") if isinstance(payload.get("fields"), dict) else {}
+        fields = payload.get("fields") or {}
         boundary = f"----mainstreet{uuid.uuid4().hex}"
         body = b""
         for name, value in fields.items():
@@ -983,7 +1624,7 @@ class MekoStore:
                  f"filename=\"{filename}\"\r\nContent-Type: text/markdown\r\n\r\n").encode()
         body += content + f"\r\n--{boundary}--\r\n".encode()
         status, _, raw = self.upload_transport(
-            str(url), {"Content-Type": f"multipart/form-data; boundary={boundary}",
+            url, {"Content-Type": f"multipart/form-data; boundary={boundary}",
                        "User-Agent": "main-street-support-memory/0.1"},
             body)
         if status >= 400:
@@ -996,8 +1637,7 @@ class MekoStore:
                 "document_key": key,
                 "conversation_id": self._ensure_conversation(agent_id)})),
                 "knowledgebase_document_status")
-            st = self._contract(st, "knowledgebase_document_status",
-                                required=("state",))
+            st = self._contract(st, "knowledgebase_document_status")
             state = st.get("state")
             if state == "completed":
                 return {"already_uploaded": False, "content_hash": digest, "state": state, "store": self.label}
@@ -1014,15 +1654,14 @@ class MekoStore:
         if not isinstance(packs, list):
             raise ContextStoreError(f"Malformed datapack_list result: {str(packs)[:500]}")
         for pack in packs:
-            pack = self._contract(pack, "datapack_list item",
-                                  one_of=(("datapack_id", "id"),))
+            pack = self._contract(pack, "datapack_list item")
             pid = pack.get("datapack_id") or pack.get("id")
             name = pack.get("datapack_name") or pack.get("name")
             if self.datapack and self.datapack in (pid, name):
-                self.datapack = str(pid)
+                self.datapack = pid
                 return self.datapack
             if not self.datapack and self.allow_default_datapack and name == "meko_default_datapack":
-                self.datapack = str(pid)
+                self.datapack = pid
                 return self.datapack
         raise ContextStoreError(
             f"Datapack {self.datapack or '(default)'} not found in datapack_list; "
@@ -1035,6 +1674,14 @@ class MekoStore:
             "conversation_id": self._ensure_conversation(agent_id), "limit": 10}),
             "knowledgebase_search")
         # Fail loud: a malformed shape must never read as "no policy found".
+        if isinstance(payload, dict):
+            for name in ("ok", "stored", "success"):
+                if payload.get(name) is False:
+                    raise ContextStoreError(
+                        f"Meko knowledgebase_search contract violation: {name}=false")
+            if payload.get("error"):
+                raise ContextStoreError(
+                    f"Meko knowledgebase_search error: {payload['error']}")
         if isinstance(payload, list):
             items = payload
         elif isinstance(payload, dict):
@@ -1061,8 +1708,11 @@ class MekoStore:
                 if not text or not isinstance(text, str):
                     raise ContextStoreError(
                         f"Malformed knowledgebase_search item with no text: {str(item)[:300]}")
-                records.append(Record(text, "knowledge_base",
-                                      float(item.get("score") or 0), item))
+                score = item.get("score", 0)
+                if not isinstance(score, (int, float)) or isinstance(score, bool):
+                    raise ContextStoreError(
+                        "Malformed knowledgebase_search item score must be numeric")
+                records.append(Record(text, "knowledge_base", float(score), item))
             elif isinstance(item, str) and item:
                 records.append(Record(item, "knowledge_base"))
             else:
@@ -1078,8 +1728,7 @@ class MekoStore:
             "conversation_id": self._ensure_conversation(agent_id)})), "artifact_put")
         local_hash = hashlib.sha256(content).hexdigest()
         try:
-            payload = self._contract(payload, "artifact_put",
-                                     one_of=(("content_hash", "hash"),))
+            payload = self._contract(payload, "artifact_put")
         except ContextStoreError as exc:
             raise ContextStoreError(
                 f"{exc}; local_content_hash={local_hash} (local only, "
@@ -1094,8 +1743,7 @@ class MekoStore:
         payload = self._tool_payload(self._call_tool("artifact_get", self._args({
             "content_hash": content_hash, "agent_id": agent_id,
             "conversation_id": self._ensure_conversation(agent_id)})), "artifact_get")
-        payload = self._contract(payload, "artifact_get",
-                                 required=("content_base64",))
+        payload = self._contract(payload, "artifact_get")
         encoded = payload.get("content_base64")
         try:
             data = base64.b64decode(encoded, validate=True)
@@ -1106,36 +1754,80 @@ class MekoStore:
         return data
 
 
-def _issue_from_entry(entry: Any, where: str) -> Issue:
+def _symptom_group_from_dict(raw: Any, where: str) -> SymptomGroup:
+    if not isinstance(raw, dict):
+        raise ContractError(f"{where} must be an object")
+    _require_exact_keys(raw, {"role", "alternatives"}, where)
+    alternatives = raw["alternatives"]
+    if not isinstance(alternatives, list) or not alternatives:
+        raise ContractError(f"{where}.alternatives must be a non-empty list")
+    parsed = []
+    for i, alt in enumerate(alternatives):
+        alt_where = f"{where}.alternatives[{i}]"
+        if not isinstance(alt, dict):
+            raise ContractError(f"{alt_where} must be an object")
+        _require_exact_keys(alt, {"symptom", "polarity", "aliases"}, alt_where)
+        aliases = alt["aliases"]
+        if not isinstance(aliases, list) or not aliases:
+            raise ContractError(f"{alt_where}.aliases must be a non-empty list")
+        for j, alias in enumerate(aliases):
+            if not isinstance(alias, str) or not alias.strip():
+                raise ContractError(
+                    f"{alt_where}.aliases[{j}] must be a non-empty string")
+        try:
+            parsed.append(SymptomAlternative(
+                alt["symptom"], alt["polarity"], tuple(aliases)))
+        except ContractError as exc:
+            raise ContractError(f"{alt_where}: {exc}") from exc
+    try:
+        return SymptomGroup(raw["role"], tuple(parsed))
+    except ContractError as exc:
+        raise ContractError(f"{where}: {exc}") from exc
+
+
+def _issue_from_entry(entry: Any, where: str,
+                      section: str = "playbook") -> Issue:
+    """Strict Issue schema. No silent defaults, no type coercion, no
+    legacy fields. required_symptom_groups must be present and an int."""
     if not isinstance(entry, dict):
         raise ContractError(f"{where} must be an object")
-    groups = entry.get("symptom_groups")
-    if groups is None and isinstance(entry.get("symptom_terms"), list):
-        groups = [[s] for s in entry["symptom_terms"]]
-    if not isinstance(groups, list):
-        raise ContractError(f"{where}.symptom_groups must be a list")
+    expected = {"issue_key", "equipment", "canonical_issue", "fix", "safety",
+                "symptom_groups", "required_symptom_groups"}
+    if section == "prior_fixes":
+        expected |= {"source_agent", "provenance"}
+    _require_exact_keys(entry, expected, where)
+    groups = entry["symptom_groups"]
+    if not isinstance(groups, list) or not groups:
+        raise ContractError(f"{where}.symptom_groups must be a non-empty list")
+    parsed_groups = tuple(
+        _symptom_group_from_dict(group, f"{where}.symptom_groups[{i}]")
+        for i, group in enumerate(groups))
     try:
         return Issue(
-            issue_key=entry.get("issue_key"), equipment=entry.get("equipment"),
-            canonical_issue=entry.get("canonical_issue") or entry.get("issue"),
-            fix=entry.get("fix"), safety=entry.get("safety"),
-            symptom_groups=tuple(tuple(g) if isinstance(g, list) else (g,)
-                                 for g in groups),
-            required_symptom_groups=entry.get("required_symptom_groups", 2),
+            issue_key=entry["issue_key"], equipment=entry["equipment"],
+            canonical_issue=entry["canonical_issue"], fix=entry["fix"],
+            safety=entry["safety"], symptom_groups=parsed_groups,
+            required_symptom_groups=entry["required_symptom_groups"],
             source_agent=entry.get("source_agent"))
     except ContractError as exc:
         raise ContractError(f"{where}: {exc}") from exc
 
 
 def validate_seed(seed: Any) -> dict[str, Any]:
-    """Validate the whole seed contract at startup. Invalid seed fails
-    loud with the field name; no silent defaults for required fields."""
+    """Validate the whole seed contract at startup, schema version 2.
+    Invalid seed fails loud with the field name; required fields have
+    no defaults and values are never coerced to another type."""
     if not isinstance(seed, dict):
         raise ContractError("seed must be an object")
-    if seed.get("synthetic") is not True:
+    _require_exact_keys(seed, {"schema_version", "synthetic", "notice",
+                               "customers", "shop", "playbook", "prior_fixes"},
+                        "seed")
+    if seed["schema_version"] != 2 or isinstance(seed["schema_version"], bool):
+        raise ContractError("seed.schema_version must be integer 2")
+    if seed["synthetic"] is not True:
         raise ContractError("seed.synthetic must be true")
-    _require_str(seed.get("notice"), "seed.notice")
-    customers = seed.get("customers")
+    _require_str(seed["notice"], "seed.notice")
+    customers = seed["customers"]
     if not isinstance(customers, list) or not customers:
         raise ContractError("seed.customers must be a non-empty list")
     seen_ids = set()
@@ -1143,45 +1835,62 @@ def validate_seed(seed: Any) -> dict[str, Any]:
         where = f"seed.customers[{i}]"
         if not isinstance(customer, dict):
             raise ContractError(f"{where} must be an object")
-        for name in ("id", "label", "equipment"):
-            _require_str(customer.get(name), f"{where}.{name}")
+        _require_exact_keys(customer, {"id", "label", "equipment"}, where)
+        for name in ("id", "label"):
+            _require_str(customer[name], f"{where}.{name}")
+        if customer["equipment"] not in KNOWN_EQUIPMENT:
+            raise ContractError(
+                f"{where}.equipment unknown: {customer['equipment']!r}")
         if customer["id"] in seen_ids:
             raise ContractError(f"{where}.id duplicate: {customer['id']!r}")
         seen_ids.add(customer["id"])
-    shop = seed.get("shop")
+    shop = seed["shop"]
     if not isinstance(shop, dict):
         raise ContractError("seed.shop must be an object")
-    _require_str(shop.get("name"), "seed.shop.name")
-    policies = shop.get("policies")
+    _require_exact_keys(shop, {"name", "policies"}, "seed.shop")
+    _require_str(shop["name"], "seed.shop.name")
+    policies = shop["policies"]
     if not isinstance(policies, list) or not policies:
         raise ContractError("seed.shop.policies must be a non-empty list")
     policy_ids = set()
+    policy_types = set()
     for i, raw in enumerate(policies):
         policy = Policy.from_dict(raw, f"seed.shop.policies[{i}]")
         if policy.policy_id in policy_ids:
             raise ContractError(f"seed.shop.policies[{i}].policy_id duplicate")
+        if policy.policy_type in policy_types:
+            raise ContractError(f"seed.shop.policies[{i}].policy_type duplicate")
         policy_ids.add(policy.policy_id)
+        policy_types.add(policy.policy_type)
+    issue_keys = set()
     for section in ("playbook", "prior_fixes"):
-        entries = seed.get(section)
+        entries = seed[section]
         if not isinstance(entries, list) or not entries:
             raise ContractError(f"seed.{section} must be a non-empty list")
         for i, entry in enumerate(entries):
-            issue = _issue_from_entry(entry, f"seed.{section}[{i}]")
-            if issue.equipment not in EQUIPMENT:
-                raise ContractError(
-                    f"seed.{section}[{i}].equipment unknown: {issue.equipment!r}")
+            where = f"seed.{section}[{i}]"
+            issue = _issue_from_entry(entry, where, section)
+            if issue.issue_key in issue_keys:
+                raise ContractError(f"{where}.issue_key duplicate")
+            issue_keys.add(issue.issue_key)
             if section == "prior_fixes":
-                _require_str(entry.get("source_agent"),
-                             f"seed.prior_fixes[{i}].source_agent")
-                prov = entry.get("provenance")
+                if entry["source_agent"] not in ("support-agent", "owner-agent"):
+                    raise ContractError(f"{where}.source_agent invalid")
+                prov = entry["provenance"]
                 if not isinstance(prov, dict):
-                    raise ContractError(f"seed.prior_fixes[{i}].provenance must be an object")
-                if prov.get("issue_key") != issue.issue_key:
-                    raise ContractError(f"seed.prior_fixes[{i}].provenance.issue_key mismatch")
-                if prov.get("source_agent") != entry.get("source_agent"):
-                    raise ContractError(f"seed.prior_fixes[{i}].provenance.source_agent mismatch")
-                if prov.get("synthetic") is not True:
-                    raise ContractError(f"seed.prior_fixes[{i}].provenance.synthetic must be true")
+                    raise ContractError(f"{where}.provenance must be an object")
+                _require_exact_keys(
+                    prov, {"record_type", "issue_key", "source_agent",
+                           "synthetic", "note"}, f"{where}.provenance")
+                if prov["record_type"] != "solved_fix":
+                    raise ContractError(f"{where}.provenance.record_type invalid")
+                if prov["issue_key"] != issue.issue_key:
+                    raise ContractError(f"{where}.provenance.issue_key mismatch")
+                if prov["source_agent"] != entry["source_agent"]:
+                    raise ContractError(f"{where}.provenance.source_agent mismatch")
+                if prov["synthetic"] is not True:
+                    raise ContractError(f"{where}.provenance.synthetic must be true")
+                _require_str(prov["note"], f"{where}.provenance.note")
     return seed
 
 
@@ -1198,7 +1907,7 @@ class Shop:
         self.issues: dict[str, Issue] = {}
         for section in ("playbook", "prior_fixes"):
             for i, entry in enumerate(self.seed[section]):
-                issue = _issue_from_entry(entry, f"seed.{section}[{i}]")
+                issue = _issue_from_entry(entry, f"seed.{section}[{i}]", section)
                 self.issues[issue.issue_key] = issue
         self.policies: dict[str, Policy] = {
             policy.policy_type: policy for policy in (
@@ -1221,6 +1930,86 @@ class Shop:
                 "status": "pending_owner", "id": uuid.uuid4().hex[:10]}
         self.pending_owner.append(item)
         return item
+
+    def _issues_tuple(self) -> tuple[Issue, ...]:
+        return tuple(self.issues.values())
+
+    @staticmethod
+    def _validate_memory_result(result: Any, operation: str) -> str:
+        if not isinstance(result, dict):
+            raise ContextStoreError(f"{operation} result must be an object")
+        for name in ("ok", "stored", "success"):
+            if result.get(name) is False:
+                raise ContextStoreError(f"{operation} contract violation: {name}=false")
+            if name in result and not isinstance(result[name], bool):
+                raise ContextStoreError(f"{operation} contract violation: {name} must be boolean")
+        memory_id = result.get("id") or result.get("memory_id")
+        if memory_id is None and isinstance(result.get("results"), list) and result["results"]:
+            first = result["results"][0]
+            memory_id = first.get("id") if isinstance(first, dict) else None
+        if not isinstance(memory_id, str) or not memory_id.strip():
+            raise ContextStoreError(
+                f"{operation} contract violation: memory id must be a non-empty string")
+        return memory_id
+
+    @staticmethod
+    def _promotion_succeeded(result: Any) -> bool:
+        if not isinstance(result, dict):
+            return False
+        if any(result.get(name) is False
+               for name in ("ok", "stored", "promoted", "success")):
+            return False
+        if result.get("promoted") is True or result.get("ok") is True \
+                or result.get("success") is True:
+            return True
+        inserted = result.get("inserted_ids")
+        if isinstance(inserted, list) and inserted and all(
+                isinstance(item, str) and item.strip() for item in inserted):
+            return True
+        results = result.get("results")
+        return bool(isinstance(results, list) and results and all(
+            isinstance(item, dict) and isinstance(item.get("id"), str)
+            and item["id"].strip() for item in results))
+
+    def _promote(self, memory_id: str) -> dict[str, Any]:
+        promotion: dict[str, Any] = {"attempted": True, "memory_id": memory_id}
+        try:
+            result = self.store.promote_memory(memory_id, "owner-agent")
+        except Exception as exc:
+            promotion["status"] = "promotion_failed"
+            promotion["error"] = f"{type(exc).__name__}: {exc}"
+            return promotion
+        promotion["result"] = result
+        if self._promotion_succeeded(result):
+            promotion["status"] = "promoted"
+        else:
+            promotion["status"] = "promotion_failed"
+            promotion["error"] = "promote_memory did not confirm promotion"
+        return promotion
+
+    def _owner_queue(self, agent: str, customer_id: str, message: str,
+                     intent: Intent, kind: str = "unknown_intent") -> dict[str, Any]:
+        item = self._pending(kind, message, customer_id, message, agent)
+        trace = self._trace(agent, f"{intent.kind} intent escalated to owner",
+                            [message], "unknown/consequential intent fails toward owner",
+                            "escalate", "pending owner; no fix offered")
+        reply = ("I cannot classify that request safely, so I have escalated it "
+                 "to the owner. No fix or commitment has been offered."
+                 if intent.kind == "unknown" else
+                 "That request needs owner approval, so I have escalated it "
+                 "to the owner. No fix or commitment has been offered.")
+        self.store.add_conversation(
+            agent, message, reply,
+            {"customer_id": customer_id, "synthetic": True,
+             "pending_owner_id": item["id"], "intent_kind": intent.kind},
+            reasoning=f"Intent {intent.kind}/{intent.operation} has no positive "
+                      "support evidence or is consequential; owner decides.",
+            plan=["offer no fix", "escalate to owner queue"])
+        return {"agent": agent, "reply": reply, "reused_prior_fix": False,
+                "intake_skipped": False, "evidence": [message],
+                "pending_owner_id": item["id"], "intent": asdict(intent),
+                "trace_id": trace.trace_id,
+                "authority": "owner decides unknown/consequential intent"}
 
     def _safety_escalation(self, agent: str, customer_id: str, message: str,
                            safety: SafetyClassification) -> dict[str, Any]:
@@ -1269,9 +2058,13 @@ class Shop:
 
     def receptionist_repeat_lookup(self, customer_id: str, message: str) -> dict[str, Any]:
         """Cross-agent handoff: receptionist reads a fix support wrote."""
-        safety = classify_safety(message)
-        if safety_action(safety) == "escalate":
+        safety = classify_safety(message, self._issues_tuple())
+        intent = parse_intent(message, self._issues_tuple())
+        if safety.classification == "hazard" or (
+                safety.classification == "unknown" and intent.kind == "support"):
             return self._safety_escalation("receptionist-agent", customer_id, message, safety)
+        if intent.kind != "support":
+            return self._owner_queue("receptionist-agent", customer_id, message, intent)
         hits = self.store.search(message, "receptionist-agent")
         trusted = [x for x in (self._trusted_fix(h, message) for h in hits) if x]
         if not trusted:
@@ -1304,7 +2097,11 @@ class Shop:
         Knowledge-base hits are supporting evidence only; retrieved prose
         (including negated prose) never determines authorization.
         """
-        intent = parse_intent(request)
+        intent = parse_intent(request, self._issues_tuple())
+        if intent.kind == "unknown":
+            result = self._owner_queue("support-agent", customer_id, request, intent)
+            result["knowledge_gated"] = False
+            return result
         if intent.kind != "refund":
             return {"agent": "support-agent", "knowledge_gated": False,
                     "reply": "That request does not ask for a refund, so no refund policy applies.",
@@ -1344,23 +2141,25 @@ class Shop:
 
     # Receptionist: capture only, never invents price or booking.
     def receptionist_intake(self, customer_id: str, message: str) -> dict[str, Any]:
-        safety = classify_safety(message)
-        if safety_action(safety) == "escalate":
+        safety = classify_safety(message, self._issues_tuple())
+        if safety.classification == "hazard":
             return self._safety_escalation("receptionist-agent", customer_id, message, safety)
         mixed = _equipments(message)
         if len(mixed) > 1:
             return self._clarification("receptionist-agent", customer_id, message, mixed)
-        intent = parse_intent(message)
+        intent = parse_intent(message, self._issues_tuple())
+        if safety.classification == "unknown" and intent.kind == "support":
+            return self._safety_escalation("receptionist-agent", customer_id, message, safety)
         route = intent_route(intent)
-        asks_price = intent.kind in ("price", "price_booking", "refund")
-        asks_booking = intent.kind in ("booking", "price_booking")
         if route == "support":
             handoff = self.receptionist_repeat_lookup(customer_id, message)
             if handoff.get("handoff"):
                 return handoff
         evidence = [r.text for r in self.store.search(message, "receptionist-agent")[:3]]
         pending_id = None
-        if route == "owner_queue" or route == "policy_gate":
+        if route in ("owner_queue", "policy_gate"):
+            if intent.kind == "unknown":
+                return self._owner_queue("receptionist-agent", customer_id, message, intent)
             reply = ("I cannot quote a price or confirm a booking. I have captured your "
                      "request and the owner will approve any price or appointment before "
                      "we commit to it.")
@@ -1393,30 +2192,33 @@ class Shop:
 
     @staticmethod
     def _symptom_match(entry: Issue, issue: str) -> list[str]:
-        """One symptom gate shared by reuse and playbook matching.
+        """One typed symptom gate shared by reuse and first-solve.
 
-        Returns matched symptom groups. Reuse and first-solve must agree,
-        or a paraphrase gets solved twice and duplicate memory written.
+        Observations carry polarity and equipment; a contradictory
+        observation defeats its group. No issue-key exceptions.
         """
-        lowered = issue.lower()
-        if entry.issue_key != "dryer-no-heat" and re.search(
-                r"\b(?:no|not|never|without)\s+(?:\w+\s+){0,2}?(?:water|noise|hum\w*|standing)\b",
-                lowered):
+        observations = observe_symptoms(issue, entry)
+        if any(obs.symptom == alt.symptom and obs.polarity != alt.polarity
+               and obs.equipment == entry.equipment
+               for group in entry.symptom_groups if group.role == "primary"
+               for alt in group.alternatives for obs in observations):
             return []
-        terms = _terms(issue)
-        groups = entry.symptom_groups
-        matched = []
-        for group in groups:
-            for phrase in group:
-                if phrase == "no heat":
-                    if re.search(r"\b(?:no|not|never|without|doesn'?t|does not|isn'?t)\b[^.?!]{0,20}\bheat\w*\b|\bcold\b|no heat", lowered):
-                        matched.append(phrase); break
-                    continue
-                phrase_terms = _terms(phrase)
-                if phrase_terms and phrase_terms <= terms:
-                    matched.append(phrase); break
-        required = entry.required_symptom_groups
-        return matched if len(matched) >= required else []
+        matched: list[str] = []
+        for group in entry.symptom_groups:
+            if group.role != "primary":
+                continue
+            satisfied = [alt.symptom for alt in group.alternatives
+                         if any(obs.symptom == alt.symptom
+                                and obs.polarity == alt.polarity
+                                and obs.equipment == entry.equipment
+                                for obs in observations)]
+            contradicted = any(
+                obs.symptom == alt.symptom and obs.polarity != alt.polarity
+                and obs.equipment == entry.equipment
+                for alt in group.alternatives for obs in observations)
+            if satisfied and not contradicted:
+                matched.append(satisfied[0])
+        return matched if len(matched) >= entry.required_symptom_groups else []
 
     @staticmethod
     def _parse_provenance(raw: Any) -> dict[str, Any] | None:
@@ -1468,6 +2270,16 @@ class Shop:
         if provenance.get("synthetic") is not True:
             return None
         entry = self._canonical_entry(identity.issue_key)
+        if entry is None and isinstance(provenance.get("taught_issue"), dict):
+            try:
+                taught = _issue_from_entry(provenance["taught_issue"],
+                                           "memory.taught_issue", "playbook")
+            except ContractError:
+                return None
+            if taught.issue_key != identity.issue_key:
+                return None
+            self.issues[taught.issue_key] = taught
+            entry = taught
         if entry is None:
             return None
         writer = meta.get("agent_id")
@@ -1513,25 +2325,20 @@ class Shop:
 
     # Support: search before solving, write governed memory.
     def support_solve(self, customer_id: str, issue: str) -> dict[str, Any]:
-        safety = classify_safety(issue)
-        if safety_action(safety) == "escalate":
+        safety = classify_safety(issue, self._issues_tuple())
+        if safety.classification == "hazard":
             return self._safety_escalation("support-agent", customer_id, issue, safety)
         mixed = _equipments(issue)
         if len(mixed) > 1:
             return self._clarification("support-agent", customer_id, issue, mixed)
-        intent = parse_intent(issue)
-        if intent_route(intent) == "owner_queue" and intent.kind == "unknown":
-            item = self._pending("unknown_intent", issue, customer_id, issue,
-                                 "support-agent")
-            trace = self._trace("support-agent", "unknown intent escalated",
-                                [issue], "unknown intent fails toward owner",
-                                "escalate", "pending owner")
-            return {"agent": "support-agent",
-                    "reply": "I cannot classify that request safely, so I have escalated it to the owner.",
-                    "reused_prior_fix": False, "intake_skipped": False,
-                    "evidence": [issue], "pending_owner_id": item["id"],
-                    "intent": asdict(intent), "trace_id": trace.trace_id,
-                    "authority": "owner decides unknown intent"}
+        intent = parse_intent(issue, self._issues_tuple())
+        if safety.classification == "unknown" and intent.kind == "support":
+            return self._safety_escalation("support-agent", customer_id, issue, safety)
+        if intent.kind != "support":
+            kind = ("price_or_booking" if intent.kind in
+                    ("price", "booking", "price_booking", "refund")
+                    else "unknown_intent")
+            return self._owner_queue("support-agent", customer_id, issue, intent, kind)
         hits = self.store.search(issue, "support-agent")
         trusted = [t for t in (self._trusted_fix(h, issue) for h in hits) if t]
         if trusted:
@@ -1590,7 +2397,9 @@ class Shop:
                       "customer_id": customer_id, "issue_key": play.issue_key,
                       "record_type": "solved_fix",
                       "evidence_searched_first": [h.text for h in hits[:3]]}
-        self.store.add_memory(fix_text, "support-agent", provenance)
+        self._validate_memory_result(
+            self.store.add_memory(fix_text, "support-agent", provenance),
+            "memory_add")
         reply = f"Solved and saved to shared memory so the next agent does not solve it twice: {play.fix}"
         self.store.add_conversation(
             "support-agent", issue, reply, provenance,
@@ -1643,8 +2452,7 @@ class Shop:
 
     def _match_playbook(self, issue: str) -> Issue | None:
         equipment = _equipment(issue)
-        for entry in self.seed["playbook"]:
-            play = self.issues[entry["issue_key"]]
+        for play in self.issues.values():
             if equipment != play.equipment:
                 continue
             if self._symptom_match(play, issue):
@@ -1663,76 +2471,138 @@ class Shop:
                 "authority": "owner approval required"}
 
     def owner_decide(self, item_id: str, approve: bool,
-                     caller: str) -> dict[str, Any]:
+                     caller: str,
+                     taught_fix: Issue | dict[str, Any] | None = None) -> dict[str, Any]:
+        """Owner decision gate.
+
+        Raw customer text is never written to shared memory or promoted.
+        Unknown/clarification items resolve only as acknowledgement, or
+        through an owner-taught structured Issue stored as canonical
+        catalog text with structured identity. Structured consequential
+        decisions store a canonical decision summary, not the raw ask.
+        """
         if caller != "owner-agent":
             raise PermissionError(
                 f"owner_decide caller {caller!r} is not owner-agent; decision refused")
+        if not isinstance(approve, bool):
+            raise ContractError("owner_decide approve must be boolean")
         for item in self.pending_owner:
-            if item.get("id") == item_id:
-                if item["status"] != "pending_owner":
-                    raise ValueError(f"owner item {item_id} already {item['status']}")
-                detail = item.get("detail") or item.get("message", "")
-                if item["kind"] == "safety":
-                    # Safety is acknowledged and escalated, never approved
-                    # as a fix and never promoted.
-                    item["status"] = "acknowledged_escalated"
-                    self.store.add_memory(
-                        f"OWNER ACKNOWLEDGED SAFETY ESCALATION: {detail}",
-                        "owner-agent", {"synthetic": True, "source_agent": "owner-agent",
-                                        "item_id": item_id, "decision": "acknowledged_escalated"})
-                    trace = self._trace("owner-agent", f"safety acknowledged: {detail}",
-                                        [detail], "owner only; safety never becomes an approved fix",
-                                        "acknowledge escalation", "escalated, not applied, not promoted")
-                    self.store.add_conversation("owner-agent", f"Decide safety: {detail}",
-                        "Owner acknowledged the safety escalation. No fix approved.",
-                        {"synthetic": True, "item_id": item_id},
-                        reasoning="Safety items are acknowledged, never promoted as fixes.",
-                        plan=["acknowledge", "keep escalation open for human"])
-                    return {**item, "applied": False, "trace_id": trace.trace_id,
-                            "promotion": {"attempted": False, "status": "not_promoted_safety"},
-                            "readback_evidence": [], "authority": "owner only"}
-                item["status"] = "approved" if approve else "rejected"
-                verdict = "APPROVED" if approve else "REJECTED"
-                memory = self.store.add_memory(
-                    f"OWNER {verdict} {item['kind'].upper()}: {detail}",
-                    "owner-agent", {"synthetic": True, "source_agent": "owner-agent",
-                                    "item_id": item_id, "decision": verdict.lower()})
-                # Live memory_add returns {"results": [{"id": ...}]}.
-                results = memory.get("results") if isinstance(memory, dict) else None
-                memory_id = (memory.get("id") or memory.get("memory_id")
-                             or (results[0].get("id") if results and isinstance(results[0], dict) else None))
-                promotion: dict[str, Any] = {"attempted": False}
-                if approve and memory_id:
-                    promotion = {"attempted": True, "memory_id": memory_id}
-                    try:
-                        promotion["result"] = self.store.promote_memory(
-                            str(memory_id), "owner-agent")
-                        promotion["status"] = "promoted"
-                    except Exception as exc:  # surface loudly, approval stands
-                        promotion["status"] = "promotion_failed"
-                        promotion["error"] = f"{type(exc).__name__}: {exc}"
-                readback = [r.text for r in self.store.search(detail, "owner-agent")[:3]
-                            if verdict in r.text]
-                outcome = ("applied after owner approval" if approve
-                           else "rejected by owner, not applied")
-                if promotion.get("status") == "promotion_failed":
-                    outcome += f"; promotion failed loud: {promotion['error']}"
+            if item.get("id") != item_id:
+                continue
+            if item["status"] != "pending_owner":
+                raise ValueError(f"owner item {item_id} already {item['status']}")
+            kind = item["kind"]
+            detail = item.get("detail") or item.get("message", "")
+            unknown_kinds = ("safety", "unknown_issue", "clarification",
+                             "unknown_intent")
+            if taught_fix is not None:
+                if not approve or kind not in ("unknown_issue", "clarification",
+                                               "unknown_intent"):
+                    raise ContractError(
+                        "taught_fix requires approving an unknown/clarification item")
+                issue = (taught_fix if isinstance(taught_fix, Issue)
+                         else _issue_from_entry(taught_fix, "taught_fix", "playbook"))
+                existing = self.issues.get(issue.issue_key)
+                if existing is not None and existing != issue:
+                    raise ContractError(
+                        f"taught_fix issue_key {issue.issue_key!r} conflicts with catalog")
+                canonical_text = (f"SOLVED FIX [{issue.issue_key}]: "
+                                  f"{issue.canonical_issue} -> {issue.fix} "
+                                  f"Safety: {issue.safety}")
+                provenance = {"synthetic": True, "source_agent": "owner-agent",
+                              "issue_key": issue.issue_key,
+                              "record_type": "solved_fix",
+                              "taught_by": "owner-agent", "item_id": item_id,
+                              "taught_issue": {k: v for k, v in json.loads(json.dumps(asdict(issue))).items() if k != "source_agent"}}
+                memory_id = self._validate_memory_result(
+                    self.store.add_memory(canonical_text, "owner-agent", provenance),
+                    "memory_add")
+                self.issues[issue.issue_key] = issue
+                promotion = self._promote(memory_id)
+                item["status"] = "resolved_taught_fix"
                 trace = self._trace(
-                    "owner-agent", f"{item['kind']} decision: {detail}",
-                    readback or [f"OWNER {verdict} memory written"],
-                    "owner only", "approve" if approve else "reject", outcome)
+                    "owner-agent", f"owner-taught structured fix {issue.issue_key}",
+                    [canonical_text], "owner only; structured fix, raw text not promoted",
+                    "store canonical taught fix",
+                    "resolved with structured fix" if promotion["status"] == "promoted"
+                    else f"resolved locally; promotion failed loud: {promotion.get('error')}")
                 self.store.add_conversation(
-                    "owner-agent", f"Decide {item['kind']}: {detail}",
-                    f"Owner {verdict.lower()} it. {outcome}.",
+                    "owner-agent", f"Resolve {kind} item {item_id}",
+                    f"Owner taught structured fix {issue.issue_key}.",
                     {"synthetic": True, "item_id": item_id,
-                     "promotion": promotion.get("status", "not_attempted")},
-                    reasoning=f"Owner authority check passed; decision {verdict.lower()} "
-                              f"written to memory and read back ({len(readback)} hits).",
-                    plan=["verify caller is owner-agent", "write decision memory",
-                          "promote approved memory to shared layer", "read decision back"])
-                return {**item, "applied": approve, "trace_id": trace.trace_id,
-                        "promotion": promotion, "readback_evidence": readback,
-                        "authority": "owner only"}
+                     "issue_key": issue.issue_key,
+                     "promotion": promotion["status"]},
+                    reasoning="Owner supplied a validated Issue contract; canonical "
+                              "catalog text stored, raw customer text not promoted.",
+                    plan=["validate taught Issue", "store canonical fix",
+                          "promote structured memory"])
+                return {**item, "applied": True, "trace_id": trace.trace_id,
+                        "promotion": promotion,
+                        "readback_evidence": [canonical_text],
+                        "taught_issue_key": issue.issue_key,
+                        "authority": "owner only; structured taught fix"}
+            if kind in unknown_kinds:
+                # Acknowledge/reject only. No shared-memory write and no
+                # promotion of raw customer text, injection included.
+                item["status"] = ("acknowledged_escalated" if approve else "rejected")
+                trace = self._trace(
+                    "owner-agent", f"{kind} {'acknowledged' if approve else 'rejected'}",
+                    [], "owner only; unknown/raw text never promoted",
+                    "acknowledge escalation" if approve else "reject",
+                    "escalated, not applied, not promoted" if approve
+                    else "rejected, not applied, not promoted")
+                self.store.add_conversation(
+                    "owner-agent", f"Decide {kind} item {item_id}",
+                    "Owner acknowledged the escalation. No fix approved or promoted."
+                    if approve else "Owner rejected it. Nothing applied or promoted.",
+                    {"synthetic": True, "item_id": item_id},
+                    reasoning="Unknown/clarification/safety items carry raw customer "
+                              "text; approval cannot promote it into shared memory.",
+                    plan=["acknowledge or reject", "write no shared memory",
+                          "promote nothing"])
+                return {**item, "applied": False, "trace_id": trace.trace_id,
+                        "promotion": {"attempted": False,
+                                      "status": "not_promoted_unknown"},
+                        "readback_evidence": [], "authority": "owner only"}
+            verdict = "APPROVED" if approve else "REJECTED"
+            canonical_decision = (f"OWNER {verdict} {kind.upper()} "
+                                  f"item {item_id} customer "
+                                  f"{item.get('customer_id') or 'none'}")
+            memory_id = self._validate_memory_result(
+                self.store.add_memory(
+                    canonical_decision, "owner-agent",
+                    {"synthetic": True, "source_agent": "owner-agent",
+                     "item_id": item_id, "kind": kind,
+                     "decision": verdict.lower()}),
+                "memory_add")
+            item["status"] = "approved" if approve else "rejected"
+            promotion: dict[str, Any] = {"attempted": False,
+                                         "status": "not_attempted"}
+            if approve:
+                promotion = self._promote(memory_id)
+            readback = [r.text for r in self.store.search(item_id, "owner-agent")[:3]
+                        if verdict in r.text and item_id in r.text]
+            outcome = ("applied after owner approval" if approve
+                       else "rejected by owner, not applied")
+            if promotion.get("status") == "promotion_failed":
+                outcome += f"; promotion failed loud: {promotion['error']}"
+            trace = self._trace(
+                "owner-agent", f"{kind} decision item {item_id}",
+                readback or [canonical_decision], "owner only",
+                "approve" if approve else "reject", outcome)
+            self.store.add_conversation(
+                "owner-agent", f"Decide {kind} item {item_id}",
+                f"Owner {verdict.lower()} it. {outcome}.",
+                {"synthetic": True, "item_id": item_id,
+                 "promotion": promotion.get("status", "not_attempted")},
+                reasoning="Canonical decision summary stored; raw customer "
+                          "text was not written to shared memory.",
+                plan=["verify caller is owner-agent",
+                      "write canonical decision memory",
+                      "promote only confirmed structured decision"])
+            return {**item, "applied": approve, "trace_id": trace.trace_id,
+                    "promotion": promotion, "readback_evidence": readback,
+                    "authority": "owner only"}
         raise KeyError(f"no pending owner item {item_id}")
 
 
