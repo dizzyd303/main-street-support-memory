@@ -850,13 +850,33 @@ def _negation_in_scope(text: str, tokens: list[_Token], start_idx: int,
             break
         if tokens[idx].text in _NEGATION_CUES:
             return True
-    # Forward negation only immediately after a single-token symptom
-    # ("heat not working"); a later cue belongs to its own clause
-    # proposition ("water sits and won't drain" negates drain, not water).
+        # A cue scopes its own proposition only. Crossing another
+        # content token means the cue belonged to that proposition:
+        # "won't drain with standing water" negates drain, and the
+        # standing water after it stays affirmed. Only auxiliaries
+        # and intensifiers may intervene ("not really cold").
+        if tokens[idx].text not in ("really", "actually", "very", "so",
+                                    "seem", "seems", "appear", "appears",
+                                    "feel", "feels", "get", "gets"):
+            break
+    # Forward negation scopes a single-token symptom only through a
+    # copula ("heat is not working") and only when the cue does not
+    # introduce its own condition proposition. A conjunction or a
+    # following condition verb owns the cue: "buzzing and not
+    # draining" and "hums won't drain" negate drain, never the hum.
     if end_idx - start_idx == 1 and end_idx < len(tokens):
-        if tokens[end_idx].text in _NEGATION_CUES and not _clause_break_between(
-                text, tokens[end_idx - 1], tokens[end_idx]):
-            return True
+        cue = tokens[end_idx]
+        if cue.text in _NEGATION_CUES and not _clause_break_between(
+                text, tokens[end_idx - 1], cue):
+            between = re.findall(r"[a-z']+",
+                                 text[tokens[end_idx - 1].end:cue.start].lower())
+            following = tokens[end_idx + 1] if end_idx + 1 < len(tokens) else None
+            if (all(word in ("is", "was", "are", "were", "be", "been")
+                    for word in between)
+                    and not (following is not None and (
+                        following.text in _CONDITION_TERMS
+                        or following.normalized in _CONDITION_TERMS))):
+                return True
     return False
 
 
@@ -1012,13 +1032,13 @@ def _asks_price_or_booking(text: str) -> tuple[bool, bool]:
 # and unrecognized residual anomaly/uncertainty escalates.
 
 _NEGATED_HAZARD = re.compile(
-    r"\b(?:not(?!\s+only\b)|no|never|isn'?t|aren'?t|wasn'?t|weren'?t|"
+    r"\b(?:not(?!\s+only\b)|no|never|nobody|no\s+one|isn'?t|aren'?t|wasn'?t|weren'?t|"
     r"doesn'?t|don'?t|without)\s+(?:really\s+|actually\s+)?"
     r"(?:have\s+|had\s+|get\s+|gets\s+|got\s+|see\s+|seen\s+|saw\s+|"
     r"notice\s+|noticed\s+)?(?:a\s+|any\s+)?"
     r"(?:gas\s+(?:problem|issue|leak|smell|odor|odour)|"
     r"(?:smell|odor|odour)\s+(?:like\s+|of\s+)?(?:gas|propane)|"
-    r"leak\w*|jolt\w*|smoke|fire|spark\w*|burning smell)\b")
+    r"leak\w*|jolt\w*|shock\w*|electrocut\w*|smoke|fire|spark\w*|burning smell)\b")
 _UNCERTAINTY = re.compile(
     r"\b(?:is it safe|not sure (?:if )?(?:it'?s )?safe|unsafe|dangerous|"
     r"hazard\w*|could (?:this|it) hurt|should i unplug)\b")
@@ -1127,6 +1147,7 @@ _HAZARD_TERMS = {
     "smoking": "fire", "melted": "electrical", "melting": "electrical",
     "exploded": "fire", "explosion": "fire",
     "electrocuted": "electrical", "electrocution": "electrical",
+    "shocked": "electrical",
 }
 
 
@@ -4247,10 +4268,14 @@ def make_server(local_dev: bool, port: int) -> tuple[ThreadingHTTPServer, str, s
                                        csrf_token=csrf_token,
                                        pending_owner=shop.attention_queue(), owner_history=shop.owner_history, panel_manifest=shop.panel_manifest(), fulfillment_ledger=[e.as_dict() for e in shop.fulfillment_ledger.values()]),
                            status=400)
-            except Exception as exc:  # fail loud on the page, no silent fallback
+            except Exception as exc:  # fail loud, status included
+                status = (404 if isinstance(exc, KeyError)
+                          else 403 if isinstance(exc, PermissionError)
+                          else 500)
                 self._send(render_page(label, error=f"{type(exc).__name__}: {exc}",
                                        csrf_token=csrf_token,
-                                       pending_owner=shop.attention_queue(), owner_history=shop.owner_history, panel_manifest=shop.panel_manifest(), fulfillment_ledger=[e.as_dict() for e in shop.fulfillment_ledger.values()]))
+                                       pending_owner=shop.attention_queue(), owner_history=shop.owner_history, panel_manifest=shop.panel_manifest(), fulfillment_ledger=[e.as_dict() for e in shop.fulfillment_ledger.values()]),
+                           status=status)
 
         def _origin_ok(self) -> bool:
             actual_port = self.server.server_address[1]

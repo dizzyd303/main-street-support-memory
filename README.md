@@ -156,7 +156,7 @@ accumulate duplicate scripted pending owner requests; demo requests
 carry a stable demo source tag and deduplication touches only those,
 never interactive customer requests.
 
-142 unit tests pass locally with the command above. No CI workflow is
+144 unit tests pass locally with the command above. No CI workflow is
 currently enabled.
 
 ## Browser voice lane

@@ -4,7 +4,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from main_street import LocalDevStore, Shop, load_seed
+from main_street import LocalDevStore, Shop, classify_safety, load_seed
 from exa_research import ResearchError, minimize_query
 
 
@@ -51,6 +51,33 @@ class SoakRegressionTest(unittest.TestCase):
             s.confirm_customer_outcome(p["id"], "wrong-customer", "done")
         closed = s.confirm_customer_outcome(p["id"], "", "confirmed")
         self.assertEqual(closed["status"], "closed")
+
+
+    def test_negation_scopes_own_proposition_only(self):
+        # Duration-soak find: a cue negated neighbouring symptoms
+        # across conjunctions and condition verbs, withholding known
+        # fixes. The cue owns its proposition only.
+        for msg in (
+            "Washer buzzing and not draining, water sitting in drum",
+            "No smoke, washer hums and won't drain, standing water",
+            "Washer never sparks, hums won't drain standing water",
+            "My washer is droning and will not drain with tub full of water",
+            "Washer hums, won't drain with standing water",
+        ):
+            s = shop()
+            r = s.support_solve("c1", msg)
+            self.assertEqual([p["kind"] for p in s.pending_owner], [], msg)
+            self.assertIn("drain pump filter", r["reply"], msg)
+
+    def test_shocked_is_safety_negated_shocked_is_not(self):
+        self.assertEqual(
+            classify_safety("My kid got shocked by the washer").classification,
+            "hazard")
+        s = shop()
+        r = s.support_solve(
+            "c1", "Nobody got shocked, washer hums won't drain standing water")
+        self.assertEqual([p["kind"] for p in s.pending_owner], [])
+        self.assertIn("drain pump filter", r["reply"])
 
 
 if __name__ == "__main__":
