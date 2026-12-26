@@ -3,9 +3,8 @@
 ContextCon theme 02, Agentic support: Never Solve It Twice.
 Public repo: https://github.com/dizzyd303/main-street-support-memory
 Synthetic shop: Young Family Repair, a family appliance repair shop.
-No real customer data, no private data. Intake is text/simulated calls
-in this slice; a voice layer is planned, not wired, and no live phone
-line is claimed.
+No real customer data, no private data. Intake is text plus browser
+voice in the web UI; no live phone line is claimed.
 
 Three agents share one governed Meko context:
 
@@ -98,6 +97,24 @@ cd main-street-support-memory && python3 main_street.py --local-dev serve
 ```
 
 Open http://127.0.0.1:8765 and press Run demo. Binds localhost only.
+
+## Browser voice lane
+
+The web UI has a browser voice intake: microphone button
+(`SpeechRecognition`/`webkitSpeechRecognition`), transcript shown in an
+editable box before sending, Stop button, and a Speak-the-reply toggle
+(`speechSynthesis` speaks only when the toggle is on). Unsupported
+browsers and denied microphone permission fall back to typing with a
+plain message. Browser support varies: Chrome and Edge support voice
+input best; Firefox and Safari may not. Some browsers, including
+Chrome, may send audio to a cloud speech service for recognition; this
+app stores no recording and adds no external service of its own.
+
+The transcript is untrusted input through the same path as text:
+receptionist captures first, safety/price/booking/refund/unknown stop
+at the owner queue, support searches governed memory before solving.
+Voice adds no bypass and invents no price or booking. The intake form
+is CSRF-protected and same-origin checked like Run demo.
 
 ## Live Meko mode
 

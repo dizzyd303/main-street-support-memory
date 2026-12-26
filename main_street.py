@@ -2675,8 +2675,95 @@ def run_demo(store: ContextStore, emit: Callable[[str], None] = print) -> dict[s
             "repeat_reused": True}
 
 
+VOICE_SCRIPT = """
+<script>
+(function () {
+  var status = document.getElementById('voice-status');
+  var transcript = document.getElementById('voice-transcript');
+  var mic = document.getElementById('voice-mic');
+  var stop = document.getElementById('voice-stop');
+  var speakToggle = document.getElementById('voice-speak-toggle');
+  var reply = document.getElementById('voice-reply');
+  var Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  var recognition = null;
+  function sayStatus(text) { if (status) { status.textContent = text; } }
+  function speakReply() {
+    if (!reply || !speakToggle || !speakToggle.checked) { return; }
+    if (!('speechSynthesis' in window)) {
+      sayStatus('Speech output is not supported in this browser. The reply is shown as text.');
+      return;
+    }
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.speak(new SpeechSynthesisUtterance(reply.textContent));
+  }
+  if (!Recognition) {
+    if (mic) { mic.disabled = true; }
+    sayStatus('Voice input is not supported in this browser. Type your message instead; it goes through the same agents and gates.');
+  } else if (mic) {
+    mic.addEventListener('click', function () {
+      recognition = new Recognition();
+      recognition.lang = 'en-US';
+      recognition.interimResults = true;
+      recognition.continuous = false;
+      recognition.onresult = function (event) {
+        var text = '';
+        for (var i = 0; i < event.results.length; i++) {
+          text += event.results[i][0].transcript;
+        }
+        transcript.value = text;
+        sayStatus('Transcript captured. Check or edit it before sending.');
+      };
+      recognition.onerror = function (event) {
+        if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+          sayStatus('Microphone permission was denied. Allow microphone access in the browser, or type your message instead.');
+        } else if (event.error === 'no-speech') {
+          sayStatus('No speech was heard. Try again, or type your message instead.');
+        } else {
+          sayStatus('Voice input failed (' + event.error + '). Type your message instead.');
+        }
+      };
+      recognition.onend = function () { sayStatus('Listening stopped. Check the transcript before sending.'); };
+      try { recognition.start(); sayStatus('Listening. Speak now.'); }
+      catch (err) { sayStatus('Voice input could not start. Type your message instead.'); }
+    });
+  }
+  if (stop) {
+    stop.addEventListener('click', function () {
+      if (recognition) { recognition.stop(); }
+      if ('speechSynthesis' in window) { window.speechSynthesis.cancel(); }
+      sayStatus('Voice stopped.');
+    });
+  }
+  if (reply && reply.getAttribute('data-auto-speak') === '1') { speakReply(); }
+})();
+</script>
+"""
+
+
+def voice_intake(store: ContextStore, message: str) -> dict[str, Any]:
+    """Browser voice transcript through the same agents and gates as text.
+
+    The transcript is untrusted input. Receptionist captures first;
+    safety, price, booking, refund, and unknown requests stop at the
+    owner queue. Only a captured support issue reaches support, which
+    searches governed memory before solving. No voice-specific bypass.
+    """
+    shop = Shop(store)
+    intake = shop.receptionist_intake("synthetic-voice-customer", message)
+    if (intake.get("pending_owner_id") or intake.get("safety_escalated")
+            or intake.get("handoff") or intake.get("clarification_needed")):
+        return {**intake, "voice_transcript_untrusted": True,
+                "pending_owner": shop.pending_owner}
+    result = shop.support_solve("synthetic-voice-customer", message)
+    return {**result, "voice_transcript_untrusted": True,
+            "intake_trace_id": intake.get("trace_id"),
+            "pending_owner": shop.pending_owner}
+
+
 def render_page(store_label: str, result: dict[str, Any] | None = None,
-                error: str | None = None, csrf_token: str = "") -> str:
+                error: str | None = None, csrf_token: str = "",
+                voice_result: dict[str, Any] | None = None,
+                voice_message: str = "", speak_reply: bool = False) -> str:
     esc = html.escape
     body = ["<h1>Main Street Call Support Memory</h1>",
             f"<p>ContextCon theme: Never Solve It Twice. Store: <strong>{esc(store_label)}</strong>. "
@@ -2686,7 +2773,48 @@ def render_page(store_label: str, result: dict[str, Any] | None = None,
             "and safety escalation.</p>",
             '<form method="post" action="/run">'
             f'<input type="hidden" name="csrf_token" value="{esc(csrf_token)}">'
-            '<button type="submit">Run demo</button></form>']
+            '<button type="submit">Run demo</button></form>',
+            "<section><h2>Browser voice intake</h2>"
+            "<p>Speak or type. The transcript is editable before you send it, "
+            "and it is untrusted input: it goes through the same receptionist, "
+            "support, safety, and owner gates as text. Unknown, price, booking, "
+            "and refund requests go to the owner; no price or booking is "
+            "invented. No recording is stored by this app.</p>"
+            "<p>Browser support varies: Chrome and Edge support voice input "
+            "best; Firefox and Safari may not. Some browsers, including "
+            "Chrome, may send audio to a cloud speech service for recognition. "
+            "If voice is unsupported or the microphone is denied, type instead.</p>"
+            '<form method="post" action="/intake">'
+            f'<input type="hidden" name="csrf_token" value="{esc(csrf_token)}">'
+            '<label for="voice-transcript">Your message</label><br>'
+            '<textarea id="voice-transcript" name="message" rows="4" cols="70" '
+            f'maxlength="1000">{esc(voice_message)}</textarea><br>'
+            '<button type="button" id="voice-mic">Use microphone</button> '
+            '<button type="button" id="voice-stop">Stop voice</button> '
+            '<label><input type="checkbox" id="voice-speak-toggle" name="speak" '
+            f'value="1"{" checked" if speak_reply else ""}> Speak the reply</label> '
+            '<button type="submit">Send to agents</button></form>'
+            '<p id="voice-status" aria-live="polite"></p>'
+            "<noscript><p>Voice needs JavaScript; typing and sending still work.</p></noscript>"
+            "</section>"]
+    if voice_result:
+        reply = str(voice_result.get("reply") or "")
+        notes = []
+        if voice_result.get("safety_escalated"):
+            notes.append("Safety escalated, no fix offered.")
+        if voice_result.get("pending_owner_id"):
+            notes.append("Owner gate: pending owner approval, no commitment made.")
+        if voice_result.get("reused_prior_fix"):
+            notes.append("Reused prior fix, intake skipped.")
+        body.append(
+            "<section><h2>Voice intake result</h2>"
+            f"<p>Agent: {esc(str(voice_result.get('agent', '')))}. "
+            f"Authority: {esc(str(voice_result.get('authority', '')))}.</p>"
+            f'<p id="voice-reply" data-auto-speak="{"1" if speak_reply else "0"}">'
+            f"{esc(reply)}</p>"
+            + "".join(f"<p>{esc(note)}</p>" for note in notes)
+            + "<details><summary>Structured detail</summary><pre>"
+            + esc(json.dumps(voice_result, indent=2)) + "</pre></details></section>")
     if error:
         body.append(f"<section><h2>Run failed loud</h2><p>{esc(error)}</p></section>")
     if result:
@@ -2724,7 +2852,7 @@ def render_page(store_label: str, result: dict[str, Any] | None = None,
         body.append("</section>")
     return ("<!doctype html><html><head><meta charset='utf-8'>"
             "<title>Main Street Call Support Memory</title></head><body>"
-            + "".join(body) + "</body></html>")
+            + "".join(body) + VOICE_SCRIPT + "</body></html>")
 
 
 def make_server(local_dev: bool, port: int) -> tuple[ThreadingHTTPServer, str, str]:
@@ -2739,14 +2867,32 @@ def make_server(local_dev: bool, port: int) -> tuple[ThreadingHTTPServer, str, s
             self._send(render_page(label, csrf_token=csrf_token))
 
         def do_POST(self) -> None:
-            if self.path != "/run":
+            if self.path not in ("/run", "/intake"):
                 self.send_error(404)
                 return
-            if not self._origin_ok() or not self._token_ok():
+            form = self._form()
+            if not self._origin_ok() or form is None or not secrets.compare_digest(
+                    form.get("csrf_token", [""])[0], csrf_token):
                 self.send_error(403, "CSRF check failed")
                 return
             try:
                 with run_lock:
+                    if self.path == "/intake":
+                        message = form.get("message", [""])[0].strip()
+                        speak = form.get("speak", [""])[0] == "1"
+                        if not message or len(message) > 1000:
+                            self._send(render_page(
+                                label, csrf_token=csrf_token,
+                                voice_message=message[:1000], speak_reply=speak,
+                                error="Message must be 1 to 1000 characters."),
+                                status=400)
+                            return
+                        voice_result = voice_intake(make_store(), message)
+                        self._send(render_page(
+                            label, csrf_token=csrf_token,
+                            voice_result=voice_result, voice_message=message,
+                            speak_reply=speak))
+                        return
                     result = run_demo(make_store(), emit=lambda _line: None)
                 self._send(render_page(label, result=result, csrf_token=csrf_token))
             except Exception as exc:  # fail loud on the page, no silent fallback
@@ -2767,20 +2913,19 @@ def make_server(local_dev: bool, port: int) -> tuple[ThreadingHTTPServer, str, s
                         return False
             return True
 
-        def _token_ok(self) -> bool:
+        def _form(self) -> dict[str, list[str]] | None:
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
-                return False
-            if length < 0 or length > 4096:
-                return False
+                return None
+            if length < 0 or length > 8192:
+                return None
             body = self.rfile.read(length).decode("utf-8", "replace")
-            supplied = urllib.parse.parse_qs(body).get("csrf_token", [""])[0]
-            return secrets.compare_digest(supplied, csrf_token)
+            return urllib.parse.parse_qs(body)
 
-        def _send(self, page: str) -> None:
+        def _send(self, page: str, status: int = 200) -> None:
             data = page.encode()
-            self.send_response(200)
+            self.send_response(status)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
