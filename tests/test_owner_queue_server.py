@@ -93,7 +93,7 @@ class PersistentServerTest(ServerCase):
         self.assertIsNotNone(match, page)
         status, page = self.request("POST", "/owner-decide", {
             "csrf_token": self.token, "item_id": match.group(1),
-            "decision": "approve",
+            "decision": "teach_and_resolve",
             "taught_issue_key": "dishwasher-grinding",
             "taught_equipment": "dishwasher",
             "taught_canonical_issue": "dishwasher grinding noise at start",
@@ -117,7 +117,7 @@ class DecisionVocabularyTest(unittest.TestCase):
                       "execution_failed"):
             self.assertFalse(proposal[field], field)
         self.assertTrue(proposal["simulated"])
-        decided = shop.owner_decide(proposal["id"], approve=True, caller="owner-agent")
+        decided = shop.owner_decide(proposal["id"], "approve", caller="owner-agent")
         self.assertTrue(decided["approved"])
         self.assertTrue(decided["recorded"])
         self.assertTrue(decided["promoted"])
@@ -134,7 +134,7 @@ class DecisionVocabularyTest(unittest.TestCase):
 
         shop = Shop(FailingPromoteStore(load_seed()))
         proposal = shop.propose_consequential("support-agent", "booking", "slot")
-        decided = shop.owner_decide(proposal["id"], approve=True, caller="owner-agent")
+        decided = shop.owner_decide(proposal["id"], "approve", caller="owner-agent")
         self.assertTrue(decided["approved"])
         self.assertTrue(decided["recorded"])
         self.assertFalse(decided["promoted"])
@@ -213,7 +213,7 @@ class TaughtPromotionFailureTest(unittest.TestCase):
             "symptom_groups": [{"role": "primary", "alternatives": [{
                 "symptom": "grinding", "polarity": "affirmed",
                 "aliases": ["grinding"]}]}]}
-        decided = shop.owner_decide(result["pending_owner_id"], approve=True,
+        decided = shop.owner_decide(result["pending_owner_id"], "teach_and_resolve",
                                     caller="owner-agent", taught_fix=taught)
         self.assertFalse(decided["promoted"])
         self.assertFalse(decided["executed"])
@@ -258,3 +258,141 @@ class SearchLimitTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+TAUGHT_FIELDS = {
+    "taught_issue_key": "dishwasher-grinding",
+    "taught_equipment": "dishwasher",
+    "taught_canonical_issue": "dishwasher grinding noise at start",
+    "taught_fix": "Power off and clear trapped glass from the sump.",
+    "taught_safety": "Disconnect power before opening the sump.",
+    "taught_symptom": "grinding",
+    "taught_aliases": "grinding"}
+
+
+class ThirdAuditOwnerActionTest(ServerCase):
+    def test_http_acknowledge_price_item_refused(self):
+        status, page = self.intake(
+            "How much will it cost and can you book me tomorrow?")
+        self.assertEqual(status, 200)
+        item_id = re.search(r"price_or_booking item ([0-9a-f]+)", page).group(1)
+        status, page = self.request("POST", "/owner-decide", {
+            "csrf_token": self.token, "item_id": item_id,
+            "decision": "acknowledge"})
+        self.assertEqual(status, 400)
+        self.assertIn("not permitted", page)
+        item = next(i for i in self.server.shop.pending_owner
+                    if i["id"] == item_id)
+        self.assertEqual(item["status"], "pending_owner")
+        self.assertEqual(self.server.shop.operations["price_or_booking"], [])
+        self.assertEqual(self.server.shop.owner_history, [])
+
+    def test_http_acknowledge_unknown_with_taught_fields_does_not_teach(self):
+        status, page = self.intake(
+            "My dishwasher makes a grinding noise when it starts.")
+        self.assertEqual(status, 200)
+        item_id = re.search(
+            r"(?:unknown_issue|unknown_intent) item ([0-9a-f]+)", page).group(1)
+        status, page = self.request("POST", "/owner-decide", {
+            "csrf_token": self.token, "item_id": item_id,
+            "decision": "acknowledge", **TAUGHT_FIELDS})
+        self.assertEqual(status, 400)
+        self.assertIn("acknowledgement never teaches", page)
+        self.assertNotIn("dishwasher-grinding", self.server.shop.issues)
+        item = next(i for i in self.server.shop.pending_owner
+                    if i["id"] == item_id)
+        self.assertEqual(item["status"], "pending_owner")
+
+    def test_http_teach_and_resolve_works_and_is_not_approval(self):
+        status, page = self.intake(
+            "My dishwasher makes a grinding noise when it starts.")
+        item_id = re.search(
+            r"(?:unknown_issue|unknown_intent) item ([0-9a-f]+)", page).group(1)
+        self.assertIn("Teach and resolve", page)
+        status, page = self.request("POST", "/owner-decide", {
+            "csrf_token": self.token, "item_id": item_id,
+            "decision": "teach_and_resolve", **TAUGHT_FIELDS})
+        self.assertEqual(status, 200)
+        self.assertIn("approved=False", page)
+        self.assertIn("acknowledged=False", page)
+        self.assertIn("executed=True", page)
+        self.assertIn("dishwasher-grinding", self.server.shop.issues)
+        self.assertIn("Owner activity history", page)
+        self.assertIn("completed", page)
+
+    def test_shop_rejects_boolean_and_wrong_kind_actions(self):
+        from main_street import ContractError, OwnerAction
+        shop = Shop(LocalDevStore(load_seed()))
+        proposal = shop.propose_consequential("support-agent", "price", "rate")
+        with self.assertRaises(ContractError):
+            shop.owner_decide(proposal["id"], True, caller="owner-agent")
+        with self.assertRaises(ContractError):
+            shop.owner_decide(proposal["id"], "acknowledge",
+                              caller="owner-agent")
+        with self.assertRaises(ContractError):
+            OwnerAction("safety", "approve")
+        with self.assertRaises(ContractError):
+            OwnerAction("safety", "teach_and_resolve")
+        decided = shop.owner_decide(
+            proposal["id"], OwnerAction("price", "approve"),
+            caller="owner-agent")
+        self.assertTrue(decided["approved"])
+        self.assertEqual(decided["action"], "approve")
+
+    def test_demo_dedupe_preserves_interactive_duplicates(self):
+        # Two identical interactive price requests, then Run demo twice.
+        for _ in range(2):
+            status, _ = self.intake(
+                "How much will it cost and can you book me tomorrow?")
+            self.assertEqual(status, 200)
+        for _ in range(2):
+            status, _ = self.request("POST", "/run",
+                                     {"csrf_token": self.token})
+            self.assertEqual(status, 200)
+        pending = [i for i in self.server.shop.pending_owner
+                   if i["status"] == "pending_owner"]
+        interactive = [i for i in pending
+                       if i.get("source") == "interactive"
+                       and i["kind"] == "price_or_booking"]
+        self.assertEqual(len(interactive), 2, pending)
+        demo = [i for i in pending if str(i.get("source", "")).startswith("demo:")]
+        signatures = [(i["kind"], i.get("customer_id"), i.get("message"))
+                      for i in demo]
+        self.assertEqual(len(signatures), len(set(signatures)), signatures)
+
+    def test_promotion_failure_visible_in_owner_history(self):
+        class FailingPromoteStore(LocalDevStore):
+            def promote_memory(self, memory_id, agent_id):
+                return {"promoted": False, "memory_id": memory_id}
+
+        shop = Shop(FailingPromoteStore(load_seed()))
+        result = shop.support_solve(
+            "synthetic-customer-a",
+            "My dishwasher makes a grinding noise when it starts.")
+        taught = {
+            "issue_key": "dishwasher-grinding", "equipment": "dishwasher",
+            "canonical_issue": "dishwasher grinding noise at start",
+            "fix": "Power off and clear trapped glass from the sump.",
+            "safety": "Disconnect power before opening the sump.",
+            "required_symptom_groups": 1,
+            "symptom_groups": [{"role": "primary", "alternatives": [{
+                "symptom": "grinding", "polarity": "affirmed",
+                "aliases": ["grinding"]}]}]}
+        decided = shop.owner_decide(
+            result["pending_owner_id"], "teach_and_resolve",
+            caller="owner-agent", taught_fix=taught)
+        self.assertTrue(decided["retryable"])
+        self.assertEqual(len(shop.owner_history), 1)
+        entry = shop.owner_history[0]
+        self.assertTrue(entry["retryable"])
+        self.assertTrue(entry["execution_failed"])
+        self.assertEqual(entry["status"], "promotion_failed")
+        self.assertTrue(entry["promotion_error"])
+        from main_street import render_page
+        page = render_page("LOCAL DEV STORE (NOT MEKO)",
+                           pending_owner=shop.pending_owner,
+                           owner_history=shop.owner_history)
+        self.assertIn("Owner activity history", page)
+        self.assertIn("retryable failure", page)
+        self.assertIn("promotion_failed", page)
+        self.assertIn("Promotion error:", page)

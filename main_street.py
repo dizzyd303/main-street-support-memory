@@ -427,6 +427,42 @@ class MemoryIdentity:
         if self.synthetic is not True:
             raise ContractError("memory.synthetic must be true")
 
+# Typed owner action contract: acknowledgement is not approval, and
+# teaching is its own explicit action. Validated inside Shop so no
+# caller (HTTP included) can collapse actions into one boolean.
+OWNER_ITEM_ACTIONS: dict[str, frozenset[str]] = {
+    "safety": frozenset({"acknowledge", "reject"}),
+    "unknown_issue": frozenset({"acknowledge", "teach_and_resolve", "reject"}),
+    "clarification": frozenset({"acknowledge", "teach_and_resolve", "reject"}),
+    "unknown_intent": frozenset({"acknowledge", "teach_and_resolve", "reject"}),
+    "price": frozenset({"approve", "reject"}),
+    "booking": frozenset({"approve", "reject"}),
+    "policy": frozenset({"approve", "reject"}),
+    "price_or_booking": frozenset({"approve", "reject"}),
+}
+OWNER_ACTIONS = frozenset(
+    {"approve", "acknowledge", "teach_and_resolve", "reject"})
+
+
+@dataclass(frozen=True)
+class OwnerAction:
+    """One owner decision, discriminated by item kind."""
+
+    item_kind: str
+    action: str
+
+    def __post_init__(self) -> None:
+        allowed = OWNER_ITEM_ACTIONS.get(self.item_kind)
+        if allowed is None:
+            raise ContractError(f"owner item kind invalid: {self.item_kind!r}")
+        if self.action not in OWNER_ACTIONS:
+            raise ContractError(f"owner action invalid: {self.action!r}")
+        if self.action not in allowed:
+            raise ContractError(
+                f"owner action {self.action!r} not permitted for "
+                f"{self.item_kind!r} item; permitted: {sorted(allowed)}")
+
+
 
 # Declared decision rules over typed fields. Extraction (regex) fills the
 # contract at the edge; these tables, not raw text, decide the route.
@@ -1936,6 +1972,13 @@ class Shop:
                 for i, raw in enumerate(self.seed["shop"]["policies"]))}
         self.traces: list[Trace] = []
         self.pending_owner: list[dict[str, Any]] = []
+        # Owner activity/history: every decided item stays visible,
+        # promotion failures included, marked retryable or completed.
+        self.owner_history: list[dict[str, Any]] = []
+        # Request source for pending items. Interactive by default;
+        # run_demo tags its scripted requests with a stable demo id so
+        # demo dedupe can never touch interactive customer requests.
+        self._request_source = "interactive"
         # Simulated operational state. Approval, recording, promotion, and
         # execution are distinct outcomes; execution here changes only
         # this in-app simulated state, never a real price/booking system.
@@ -1953,6 +1996,7 @@ class Shop:
                  message: str = "", proposed_by: str = "") -> dict[str, Any]:
         item = {"kind": kind, "detail": detail, "customer_id": customer_id,
                 "message": message or detail, "proposed_by": proposed_by,
+                "source": self._request_source,
                 "status": "pending_owner", "id": uuid.uuid4().hex[:10]}
         self.pending_owner.append(item)
         return item
@@ -2514,6 +2558,28 @@ class Shop:
                 return play
         return None
 
+    def _record_owner_history(self, item: dict[str, Any], action: str,
+                              outcome: dict[str, Any]) -> None:
+        retryable = bool(outcome.get("execution_failed")
+                         or item.get("status") == "promotion_failed")
+        entry = {"item_id": item["id"], "kind": item["kind"],
+                 "customer_id": item.get("customer_id") or "",
+                 "source": item.get("source", "interactive"),
+                 "action": action, "status": item["status"],
+                 "approved": bool(outcome.get("approved")),
+                 "acknowledged": bool(outcome.get("acknowledged")),
+                 "safety_clearance": False,
+                 "recorded": bool(outcome.get("recorded")),
+                 "promoted": bool(outcome.get("promoted")),
+                 "executed": bool(outcome.get("executed")),
+                 "execution_failed": bool(outcome.get("execution_failed")),
+                 "retryable": retryable,
+                 "promotion_error": (outcome.get("promotion") or {}).get("error")
+                 if isinstance(outcome.get("promotion"), dict) else None}
+        item["decision_action"] = action
+        item["retryable"] = retryable
+        self.owner_history.append(entry)
+
     # Owner: consequential changes need explicit approval.
     def propose_consequential(self, proposed_by: str, kind: str, detail: str) -> dict[str, Any]:
         if kind not in ("price", "booking", "policy"):
@@ -2528,36 +2594,56 @@ class Shop:
                 "execution_failed": False, "simulated": True,
                 "authority": "owner approval required"}
 
-    def owner_decide(self, item_id: str, approve: bool,
+    def owner_decide(self, item_id: str, action: str | OwnerAction,
                      caller: str,
                      taught_fix: Issue | dict[str, Any] | None = None) -> dict[str, Any]:
-        """Owner decision gate.
+        """Owner decision gate, typed action contract.
 
+        Permitted actions are discriminated by item kind and validated
+        here, inside Shop: safety acknowledge/reject; unknown and
+        clarification acknowledge/teach_and_resolve/reject; price,
+        booking, and policy approve/reject. Acknowledgement is never
+        approval and never teaches; teaching happens only through the
+        explicit teach_and_resolve action with a structured Issue.
         Raw customer text is never written to shared memory or promoted.
-        Unknown/clarification items resolve only as acknowledgement, or
-        through an owner-taught structured Issue stored as canonical
-        catalog text with structured identity. Structured consequential
-        decisions store a canonical decision summary, not the raw ask.
         """
         if caller != "owner-agent":
             raise PermissionError(
                 f"owner_decide caller {caller!r} is not owner-agent; decision refused")
-        if not isinstance(approve, bool):
-            raise ContractError("owner_decide approve must be boolean")
+        if isinstance(action, OwnerAction):
+            action_name = action.action
+        elif isinstance(action, str):
+            action_name = action
+        else:
+            raise ContractError(
+                "owner_decide action must be an OwnerAction or action string; "
+                "a boolean cannot express acknowledgement vs approval")
         for item in self.pending_owner:
             if item.get("id") != item_id:
                 continue
             if item["status"] != "pending_owner":
                 raise ValueError(f"owner item {item_id} already {item['status']}")
             kind = item["kind"]
+            # Contract validation against the actual item kind. This is
+            # the authority boundary; HTTP/UI choices cannot bypass it.
+            contract = OwnerAction(kind, action_name)
+            if isinstance(action, OwnerAction) and action.item_kind != kind:
+                raise ContractError(
+                    f"owner action contract kind {action.item_kind!r} does not "
+                    f"match item kind {kind!r}")
+            approve = contract.action == "approve"
+            acknowledge = contract.action == "acknowledge"
             detail = item.get("detail") or item.get("message", "")
             unknown_kinds = ("safety", "unknown_issue", "clarification",
                              "unknown_intent")
-            if taught_fix is not None:
-                if not approve or kind not in ("unknown_issue", "clarification",
-                                               "unknown_intent"):
-                    raise ContractError(
-                        "taught_fix requires approving an unknown/clarification item")
+            if contract.action == "teach_and_resolve" and taught_fix is None:
+                raise ContractError(
+                    "teach_and_resolve requires a structured taught_fix")
+            if taught_fix is not None and contract.action != "teach_and_resolve":
+                raise ContractError(
+                    "taught_fix is only accepted with the explicit "
+                    "teach_and_resolve action; acknowledgement never teaches")
+            if contract.action == "teach_and_resolve":
                 issue = (taught_fix if isinstance(taught_fix, Issue)
                          else _issue_from_entry(taught_fix, "taught_fix", "playbook"))
                 existing = self.issues.get(issue.issue_key)
@@ -2598,7 +2684,8 @@ class Shop:
                               "catalog text stored, raw customer text not promoted.",
                     plan=["validate taught Issue", "store canonical fix",
                           "promote structured memory"])
-                return {**item, "approved": True, "acknowledged": True,
+                result = {**item, "action": contract.action,
+                        "approved": False, "acknowledged": False,
                         "safety_clearance": False, "recorded": True,
                         "promoted": promoted,
                         "executed": promoted, "execution_failed": not promoted,
@@ -2607,27 +2694,30 @@ class Shop:
                         "readback_evidence": [canonical_text],
                         "taught_issue_key": issue.issue_key,
                         "authority": "owner only; structured taught fix"}
+                self._record_owner_history(item, contract.action, result)
+                result["retryable"] = item["retryable"]
+                return result
             if kind in unknown_kinds:
                 # Acknowledge/reject only. No shared-memory write and no
                 # promotion of raw customer text, injection included.
-                item["status"] = ("acknowledged_escalated" if approve else "rejected")
+                item["status"] = ("acknowledged_escalated" if acknowledge else "rejected")
                 trace = self._trace(
-                    "owner-agent", f"{kind} {'acknowledged' if approve else 'rejected'}",
+                    "owner-agent", f"{kind} {'acknowledged' if acknowledge else 'rejected'}",
                     [], "owner only; unknown/raw text never promoted",
-                    "acknowledge escalation" if approve else "reject",
-                    "acknowledged; not recorded, not promoted, not executed" if approve
+                    "acknowledge escalation" if acknowledge else "reject",
+                    "acknowledged; not recorded, not promoted, not executed" if acknowledge
                     else "rejected; not recorded, not promoted, not executed")
                 self.store.add_conversation(
                     "owner-agent", f"Decide {kind} item {item_id}",
                     "Owner acknowledged the escalation. No fix recorded, promoted, or executed."
-                    if approve else "Owner rejected it. Nothing recorded, promoted, or executed.",
+                    if acknowledge else "Owner rejected it. Nothing recorded, promoted, or executed.",
                     {"synthetic": True, "item_id": item_id},
                     reasoning="Unknown/clarification/safety items carry raw customer "
                               "text; approval cannot promote it into shared memory.",
                     plan=["acknowledge or reject", "write no shared memory",
                           "promote nothing"])
-                return {**item, "approved": False,
-                        "acknowledged": approve, "safety_clearance": False,
+                result = {**item, "action": contract.action, "approved": False,
+                        "acknowledged": acknowledge, "safety_clearance": False,
                         "recorded": False,
                         "promoted": False, "executed": False,
                         "execution_failed": False, "simulated": False,
@@ -2635,6 +2725,9 @@ class Shop:
                         "promotion": {"attempted": False,
                                       "status": "not_promoted_unknown"},
                         "readback_evidence": [], "authority": "owner only"}
+                self._record_owner_history(item, contract.action, result)
+                result["retryable"] = item["retryable"]
+                return result
             verdict = "APPROVED" if approve else "REJECTED"
             canonical_decision = (f"OWNER {verdict} {kind.upper()} "
                                   f"item {item_id} customer "
@@ -2687,7 +2780,8 @@ class Shop:
                 plan=["verify caller is owner-agent",
                       "write canonical decision memory",
                       "promote only confirmed structured decision"])
-            return {**item, "approved": approve, "acknowledged": False,
+            result = {**item, "action": contract.action,
+                    "approved": approve, "acknowledged": False,
                     "safety_clearance": False, "recorded": True,
                     "promoted": promoted, "executed": executed,
                     "execution_failed": execution_failed, "simulated": True,
@@ -2696,13 +2790,31 @@ class Shop:
                     "promotion": promotion, "readback_evidence": readback,
                     "authority": "owner only; simulated execution, no real "
                                  "price/booking system connected"}
+            self._record_owner_history(item, contract.action, result)
+            result["retryable"] = item["retryable"]
+            return result
         raise KeyError(f"no pending owner item {item_id}")
+
+
+DEMO_SOURCE = "demo:main-street-v1"
 
 
 def run_demo(store: ContextStore, emit: Callable[[str], None] = print,
              shop: Shop | None = None) -> dict[str, Any]:
     seed = load_seed()
     shop = shop if shop is not None else Shop(store, seed)
+    # Tag every scripted request with the stable demo source so demo
+    # dedupe below can only ever remove demo-generated duplicates.
+    previous_source = shop._request_source
+    shop._request_source = DEMO_SOURCE
+    try:
+        return _run_demo_steps(store, emit, shop, seed)
+    finally:
+        shop._request_source = previous_source
+
+
+def _run_demo_steps(store: ContextStore, emit: Callable[[str], None],
+                    shop: Shop, seed: dict[str, Any]) -> dict[str, Any]:
     emit(f"Store: {store.label}")
     emit(f"Shop: {seed['shop']['name']} (synthetic)")
     steps: list[tuple[str, dict[str, Any]]] = []
@@ -2736,22 +2848,26 @@ def run_demo(store: ContextStore, emit: Callable[[str], None] = print,
                                           "Set washer drain service call at a flat synthetic rate")
     steps.append(("5 consequential price change proposed: owner gate blocks", proposal))
     steps.append(("6 owner approves: recorded, promoted, simulated execution",
-                  shop.owner_decide(proposal["id"], approve=True, caller="owner-agent")))
+                  shop.owner_decide(proposal["id"], "approve", caller="owner-agent")))
     # Repeated demo runs on a persistent server Shop must not accumulate
-    # duplicate scripted owner requests. Keep the earliest pending item
-    # for each identical signature; interactive items are preserved.
-    seen_pending: set[tuple[Any, ...]] = set()
+    # duplicate scripted owner requests. Dedupe applies ONLY to items
+    # tagged with the stable demo source; interactive customer requests
+    # are never removed, even when identical to each other or to demo
+    # items.
+    seen_demo: set[tuple[Any, ...]] = set()
     deduped_pending: list[dict[str, Any]] = []
     for pending_item in shop.pending_owner:
-        if pending_item.get("status") == "pending_owner":
-            signature = (pending_item.get("kind"),
+        if (pending_item.get("status") == "pending_owner"
+                and pending_item.get("source") == DEMO_SOURCE):
+            signature = (pending_item.get("source"),
+                         pending_item.get("kind"),
                          pending_item.get("customer_id"),
                          pending_item.get("message"),
                          pending_item.get("detail"),
                          pending_item.get("proposed_by"))
-            if signature in seen_pending:
+            if signature in seen_demo:
                 continue
-            seen_pending.add(signature)
+            seen_demo.add(signature)
         deduped_pending.append(pending_item)
     shop.pending_owner = deduped_pending
     artifact = shop.export_traces()
@@ -2878,7 +2994,8 @@ def render_page(store_label: str, result: dict[str, Any] | None = None,
                 voice_result: dict[str, Any] | None = None,
                 voice_message: str = "", speak_reply: bool = False,
                 pending_owner: list[dict[str, Any]] | None = None,
-                owner_result: dict[str, Any] | None = None) -> str:
+                owner_result: dict[str, Any] | None = None,
+                owner_history: list[dict[str, Any]] | None = None) -> str:
     esc = html.escape
     body = ["<h1>Main Street Call Support Memory</h1>",
             f"<p>ContextCon theme: Never Solve It Twice. Store: <strong>{esc(store_label)}</strong>. "
@@ -2938,11 +3055,21 @@ def render_page(store_label: str, result: dict[str, Any] | None = None,
         body.append("<p>No pending owner items.</p>")
     for item in pending:
         item_id = esc(str(item.get("id", "")))
-        acknowledge_only = item.get("kind") in (
-            "safety", "unknown_issue", "clarification", "unknown_intent")
-        positive_value = "acknowledge" if acknowledge_only else "approve"
-        positive_label = ("Acknowledge escalation" if item.get("kind") == "safety"
-                          else "Acknowledge" if acknowledge_only else "Approve")
+        kind = str(item.get("kind", ""))
+        # Options mirror the Shop action contract exactly; the server
+        # re-validates, so a forged form value cannot widen authority.
+        if kind == "safety":
+            action_options = [("acknowledge", "Acknowledge escalation"),
+                              ("reject", "Reject")]
+        elif kind in ("unknown_issue", "clarification", "unknown_intent"):
+            action_options = [("acknowledge", "Acknowledge"),
+                              ("teach_and_resolve", "Teach and resolve"),
+                              ("reject", "Reject")]
+        else:
+            action_options = [("approve", "Approve"), ("reject", "Reject")]
+        options_html = "".join(
+            f'<option value="{esc(value)}">{esc(label)}</option>'
+            for value, label in action_options)
         body.append(
             f"<article><h3>{esc(str(item.get('kind', '')))} item {item_id}</h3>"
             f"<p>Customer: {esc(str(item.get('customer_id') or 'none'))}. "
@@ -2952,11 +3079,10 @@ def render_page(store_label: str, result: dict[str, Any] | None = None,
             f'<input type="hidden" name="csrf_token" value="{esc(csrf_token)}">'
             f'<input type="hidden" name="item_id" value="{item_id}">'
             '<label>Decision <select name="decision">'
-            f'<option value="{positive_value}">{positive_label}</option>'
-            '<option value="reject">Reject</option></select></label> '
+            + options_html + '</select></label> '
             '<button type="submit">Submit owner decision</button>'
-            "<details><summary>Optional owner-taught structured fix "
-            "(unknown items only)</summary>"
+            "<details><summary>Owner-taught structured fix "
+            "(teach and resolve only; acknowledgement never teaches)</summary>"
             '<label>Issue key <input name="taught_issue_key" '
             'placeholder="dishwasher-grinding"></label><br>'
             '<label>Equipment <input name="taught_equipment" '
@@ -2969,6 +3095,32 @@ def render_page(store_label: str, result: dict[str, Any] | None = None,
             '<label>Symptom aliases, comma separated '
             '<input name="taught_aliases" size="70" placeholder="grinding"></label>'
             "</details></form></article>")
+    body.append("</section>")
+    history = owner_history or []
+    body.append("<section><h2>Owner activity history</h2>"
+                "<p>Decided items stay visible here, promotion failures "
+                "included. Retryable failures are distinguished from "
+                "completed decisions; a failed taught fix stays inactive "
+                "until a later teach and resolve promotes.</p>")
+    if not history:
+        body.append("<p>No owner decisions yet.</p>")
+    for entry in history:
+        state = ("retryable failure" if entry.get("retryable")
+                 else "completed")
+        body.append(
+            f"<article><h3>{esc(str(entry.get('kind', '')))} item "
+            f"{esc(str(entry.get('item_id', '')))}: {esc(state)}</h3>"
+            f"<p>Action: {esc(str(entry.get('action', '')))}. "
+            f"Status: {esc(str(entry.get('status', '')))}. "
+            f"approved={esc(str(entry.get('approved')))}, "
+            f"acknowledged={esc(str(entry.get('acknowledged')))}, "
+            f"promoted={esc(str(entry.get('promoted')))}, "
+            f"executed={esc(str(entry.get('executed')))}, "
+            f"execution_failed={esc(str(entry.get('execution_failed')))}, "
+            f"retryable={esc(str(entry.get('retryable')))}.</p>"
+            + (f"<p>Promotion error: {esc(str(entry['promotion_error']))}</p>"
+               if entry.get("promotion_error") else "")
+            + "</article>")
     body.append("</section>")
     if voice_result:
         reply = str(voice_result.get("reply") or "")
@@ -3040,7 +3192,7 @@ def make_server(local_dev: bool, port: int) -> tuple[ThreadingHTTPServer, str, s
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             self._send(render_page(label, csrf_token=csrf_token,
-                                   pending_owner=shop.pending_owner))
+                                   pending_owner=shop.pending_owner, owner_history=shop.owner_history))
 
         def do_POST(self) -> None:
             if self.path not in ("/run", "/intake", "/owner-decide"):
@@ -3060,7 +3212,7 @@ def make_server(local_dev: bool, port: int) -> tuple[ThreadingHTTPServer, str, s
                             self._send(render_page(
                                 label, csrf_token=csrf_token,
                                 voice_message=message[:1000], speak_reply=speak,
-                                pending_owner=shop.pending_owner,
+                                pending_owner=shop.pending_owner, owner_history=shop.owner_history,
                                 error="Message must be 1 to 1000 characters."),
                                 status=400)
                             return
@@ -3069,16 +3221,16 @@ def make_server(local_dev: bool, port: int) -> tuple[ThreadingHTTPServer, str, s
                             label, csrf_token=csrf_token,
                             voice_result=voice_result, voice_message=message,
                             speak_reply=speak,
-                            pending_owner=shop.pending_owner))
+                            pending_owner=shop.pending_owner, owner_history=shop.owner_history))
                         return
                     if self.path == "/owner-decide":
                         item_id = form.get("item_id", [""])[0].strip()
                         decision = form.get("decision", [""])[0].strip()
-                        if decision not in ("approve", "acknowledge", "reject") or not item_id:
+                        if decision not in OWNER_ACTIONS or not item_id:
                             self._send(render_page(
                                 label, csrf_token=csrf_token,
-                                pending_owner=shop.pending_owner,
-                                error="Owner decision must name an item and approve, acknowledge, or reject."),
+                                pending_owner=shop.pending_owner, owner_history=shop.owner_history,
+                                error="Owner decision must name an item and a valid owner action."),
                                 status=400)
                             return
                         taught_fix = None
@@ -3091,7 +3243,7 @@ def make_server(local_dev: bool, port: int) -> tuple[ThreadingHTTPServer, str, s
                             if not all(taught_values.values()):
                                 self._send(render_page(
                                     label, csrf_token=csrf_token,
-                                    pending_owner=shop.pending_owner,
+                                    pending_owner=shop.pending_owner, owner_history=shop.owner_history,
                                     error="Owner-taught fix needs every structured field, or none."),
                                     status=400)
                                 return
@@ -3110,21 +3262,29 @@ def make_server(local_dev: bool, port: int) -> tuple[ThreadingHTTPServer, str, s
                                         "symptom": taught_values["symptom"],
                                         "polarity": "affirmed",
                                         "aliases": aliases}]}]}
+                        # Action passes through un-collapsed; Shop
+                        # validates it against the item kind.
                         owner_result = shop.owner_decide(
-                            item_id, approve=decision in ("approve", "acknowledge"),
+                            item_id, decision,
                             caller="owner-agent", taught_fix=taught_fix)
                         self._send(render_page(
                             label, csrf_token=csrf_token,
-                            pending_owner=shop.pending_owner,
+                            pending_owner=shop.pending_owner, owner_history=shop.owner_history,
                             owner_result=owner_result))
                         return
                     result = run_demo(store, emit=lambda _line: None, shop=shop)
                 self._send(render_page(label, result=result, csrf_token=csrf_token,
-                                       pending_owner=shop.pending_owner))
+                                       pending_owner=shop.pending_owner, owner_history=shop.owner_history))
+            except ContractError as exc:
+                # Authority-contract refusal: fail loud, item unchanged.
+                self._send(render_page(label, error=f"ContractError: {exc}",
+                                       csrf_token=csrf_token,
+                                       pending_owner=shop.pending_owner, owner_history=shop.owner_history),
+                           status=400)
             except Exception as exc:  # fail loud on the page, no silent fallback
                 self._send(render_page(label, error=f"{type(exc).__name__}: {exc}",
                                        csrf_token=csrf_token,
-                                       pending_owner=shop.pending_owner))
+                                       pending_owner=shop.pending_owner, owner_history=shop.owner_history))
 
         def _origin_ok(self) -> bool:
             actual_port = self.server.server_address[1]

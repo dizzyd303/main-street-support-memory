@@ -15,15 +15,20 @@ Three agents share one governed Meko context:
   Matching is mechanical (normalized terms, synonyms, stemming, equipment
   and symptom gates), not semantic retrieval, and it refuses rather than
   guessing when the match is weak.
-- **Owner** approves or rejects price, booking, policy, and safety items.
+- **Owner** acts through a typed action contract validated in the
+  Shop: safety items acknowledge/reject only, unknown/clarification
+  items acknowledge, teach-and-resolve, or reject, and price, booking,
+  and policy items approve/reject. Acknowledgement is never approval
+  and never teaches; teaching is its own explicit action.
   Decisions require the owner-agent caller identity. That check is an
   in-process string check (honor system inside this app), not
   authentication; real deployment needs authenticated identity. The web
   UI keeps one store and Shop for the server lifetime, so memories and
   the pending owner queue survive across browser requests. The Owner
-  queue section lists pending items and accepts approve/reject plus an
-  optional structured owner-taught fix, CSRF and same-origin checked,
-  localhost only.
+  queue section lists pending items with only the actions permitted
+  for each item kind, plus an Owner activity history section where
+  decided items and retryable promotion failures stay visible instead
+  of disappearing. CSRF and same-origin checked, localhost only.
 - Approval is not execution. Owner results distinguish `approved`,
   `recorded`, `promoted`, `executed`, `execution_failed`, and
   `simulated`. Price/booking/policy execution is simulated in-app
@@ -109,7 +114,9 @@ then decide pending items in the Owner queue. Binds localhost only.
 One store and Shop live for the whole server session, so a second
 customer in different words reuses the first customer's solved fix
 across separate browser requests. Repeated Run demo submissions do not
-accumulate duplicate pending owner requests.
+accumulate duplicate scripted pending owner requests; demo requests
+carry a stable demo source tag and deduplication touches only those,
+never interactive customer requests.
 
 GitHub Actions runs the unit suite on push and pull request
 (`.github/workflows/tests.yml`).
