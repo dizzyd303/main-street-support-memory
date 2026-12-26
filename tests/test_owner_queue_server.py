@@ -1,0 +1,171 @@
+import http.client
+import re
+import threading
+import unittest
+import urllib.parse
+
+from main_street import LocalDevStore, Shop, load_seed, make_server
+
+
+class ServerCase(unittest.TestCase):
+    def setUp(self):
+        self.server, _label, self.token = make_server(True, 0)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def request(self, method, path, fields=None, headers=None):
+        body = urllib.parse.urlencode(fields or {}) if fields is not None else None
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request(method, path, body=body, headers={
+            "Content-Type": "application/x-www-form-urlencoded", **(headers or {})})
+        resp = conn.getresponse()
+        text = resp.read().decode()
+        conn.close()
+        return resp.status, text
+
+    def intake(self, message):
+        return self.request("POST", "/intake",
+                            {"csrf_token": self.token, "message": message})
+
+
+class PersistentServerTest(ServerCase):
+    def test_two_http_requests_reuse_without_second_solved_memory(self):
+        status, page = self.intake(
+            "My front-load washer is humming at the drain and there is standing water.")
+        self.assertEqual(status, 200)
+        self.assertIn("drain pump", page)
+        solved = [r for r in self.server.shop.store.records
+                  if r.metadata.get("issue_key") == "washer-drain-hum"]
+        self.assertEqual(len(solved), 1)
+
+        status, page = self.intake(
+            "Water is still sitting in my laundry machine and it hums when it tries to empty.")
+        self.assertEqual(status, 200)
+        self.assertIn("Reused prior fix, intake skipped.", page)
+        self.assertIn("&quot;reused_prior_fix&quot;: true", page)
+        solved = [r for r in self.server.shop.store.records
+                  if r.metadata.get("issue_key") == "washer-drain-hum"]
+        self.assertEqual(len(solved), 1)
+
+    def test_owner_queue_visible_and_decidable_over_http(self):
+        status, page = self.intake("How much will it cost and can you book me tomorrow?")
+        self.assertEqual(status, 200)
+        match = re.search(r"price_or_booking item ([0-9a-f]+)", page)
+        self.assertIsNotNone(match, page)
+        item_id = match.group(1)
+
+        status, page = self.request("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("Owner queue", page)
+        self.assertIn(item_id, page)
+        self.assertIn("not authentication", page)
+        self.assertIn("simulated", page)
+
+        status, _ = self.request("POST", "/owner-decide",
+                                 {"item_id": item_id, "decision": "approve"})
+        self.assertEqual(status, 403)
+        status, _ = self.request(
+            "POST", "/owner-decide",
+            {"csrf_token": self.token, "item_id": item_id, "decision": "approve"},
+            {"Origin": "http://evil.example"})
+        self.assertEqual(status, 403)
+
+        status, page = self.request(
+            "POST", "/owner-decide",
+            {"csrf_token": self.token, "item_id": item_id, "decision": "approve"})
+        self.assertEqual(status, 200)
+        for text in ("approved=True", "recorded=True", "promoted=True",
+                     "executed=True", "execution_failed=False", "simulated=True",
+                     "No pending owner items."):
+            self.assertIn(text, page)
+        self.assertEqual(len(self.server.shop.operations["price_or_booking"]), 1)
+
+    def test_owner_taught_fix_form_then_repeat_reuses(self):
+        status, page = self.intake("My dishwasher makes a grinding noise when it starts.")
+        self.assertEqual(status, 200)
+        match = re.search(r"(?:unknown_issue|unknown_intent) item ([0-9a-f]+)", page)
+        self.assertIsNotNone(match, page)
+        status, page = self.request("POST", "/owner-decide", {
+            "csrf_token": self.token, "item_id": match.group(1),
+            "decision": "approve",
+            "taught_issue_key": "dishwasher-grinding",
+            "taught_equipment": "dishwasher",
+            "taught_canonical_issue": "dishwasher grinding noise at start",
+            "taught_fix": "Power off and clear trapped glass from the sump.",
+            "taught_safety": "Disconnect power before opening the sump.",
+            "taught_symptom": "grinding",
+            "taught_aliases": "grinding"})
+        self.assertEqual(status, 200)
+        self.assertIn("executed=True", page)
+        status, page = self.intake("My dishwasher makes a grinding noise when it starts.")
+        self.assertEqual(status, 200)
+        self.assertIn("clear trapped glass", page)
+        self.assertIn("&quot;reused_prior_fix&quot;: true", page)
+
+
+class DecisionVocabularyTest(unittest.TestCase):
+    def test_approval_recording_promotion_execution_distinct(self):
+        shop = Shop(LocalDevStore(load_seed()))
+        proposal = shop.propose_consequential("support-agent", "price", "flat rate")
+        for field in ("approved", "recorded", "promoted", "executed",
+                      "execution_failed"):
+            self.assertFalse(proposal[field], field)
+        self.assertTrue(proposal["simulated"])
+        decided = shop.owner_decide(proposal["id"], approve=True, caller="owner-agent")
+        self.assertTrue(decided["approved"])
+        self.assertTrue(decided["recorded"])
+        self.assertTrue(decided["promoted"])
+        self.assertTrue(decided["executed"])
+        self.assertFalse(decided["execution_failed"])
+        self.assertTrue(decided["simulated"])
+        self.assertNotIn("applied", decided)
+        self.assertEqual(shop.operations["price"][0]["status"], "simulated_executed")
+
+    def test_promotion_failure_is_execution_failed_not_executed(self):
+        class FailingPromoteStore(LocalDevStore):
+            def promote_memory(self, memory_id, agent_id):
+                return {"promoted": False, "memory_id": memory_id}
+
+        shop = Shop(FailingPromoteStore(load_seed()))
+        proposal = shop.propose_consequential("support-agent", "booking", "slot")
+        decided = shop.owner_decide(proposal["id"], approve=True, caller="owner-agent")
+        self.assertTrue(decided["approved"])
+        self.assertTrue(decided["recorded"])
+        self.assertFalse(decided["promoted"])
+        self.assertFalse(decided["executed"])
+        self.assertTrue(decided["execution_failed"])
+        self.assertEqual(shop.operations["booking"], [])
+
+
+class IssueKeyRetrievalTest(unittest.TestCase):
+    def test_issue_key_lookup_recovers_fix_contextual_search_missed(self):
+        store = LocalDevStore(load_seed())
+        shop = Shop(store)
+        issue = "My front-load washer is humming at the drain and there is standing water."
+        first = shop.support_solve("synthetic-customer-a", issue)
+        self.assertFalse(first["reused_prior_fix"])
+
+        class TruncatingStore:
+            label = store.label
+
+            def __getattr__(self, name):
+                return getattr(store, name)
+
+            def search(self, query, agent_id):
+                return []
+
+        restarted = Shop(TruncatingStore())
+        repeat = restarted.support_solve(
+            "synthetic-customer-b",
+            "Water is still sitting in my laundry machine and it hums when it tries to empty.")
+        self.assertTrue(repeat["reused_prior_fix"])
+        self.assertIn("drain pump", repeat["reply"])
+
+
+if __name__ == "__main__":
+    unittest.main()

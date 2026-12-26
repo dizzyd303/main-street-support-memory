@@ -34,16 +34,16 @@ class OwnerGateTest(unittest.TestCase):
     def test_consequential_change_blocked_until_owner_approves(self):
         shop = Shop(LocalDevStore(load_seed()))
         proposal = shop.propose_consequential("support-agent", "price", "flat synthetic rate")
-        self.assertFalse(proposal["applied"])
+        self.assertFalse(proposal["executed"])
         self.assertEqual(proposal["status"], "pending_owner")
         decided = shop.owner_decide(proposal["id"], approve=True, caller="owner-agent")
-        self.assertTrue(decided["applied"])
+        self.assertTrue(decided["executed"])
 
     def test_owner_rejection_does_not_apply(self):
         shop = Shop(LocalDevStore(load_seed()))
         proposal = shop.propose_consequential("support-agent", "booking", "book synthetic slot")
         decided = shop.owner_decide(proposal["id"], approve=False, caller="owner-agent")
-        self.assertFalse(decided["applied"])
+        self.assertFalse(decided["executed"])
         self.assertEqual(decided["status"], "rejected")
 
 
@@ -302,7 +302,7 @@ class OwnerQueuePathTest(unittest.TestCase):
             "synthetic-customer-a", "Can you come out Friday at 2pm? What do you charge?")
         self.assertTrue(intake["pending_owner_id"])
         decided = shop.owner_decide(intake["pending_owner_id"], approve=True, caller="owner-agent")
-        self.assertTrue(decided["applied"])
+        self.assertTrue(decided["executed"])
         self.assertEqual(decided["promotion"]["status"], "promoted")
         self.assertTrue(any("OWNER APPROVED" in e for e in decided["readback_evidence"]))
 
@@ -311,7 +311,7 @@ class OwnerQueuePathTest(unittest.TestCase):
         intake = shop.receptionist_intake(
             "synthetic-customer-a", "How much will it cost?")
         decided = shop.owner_decide(intake["pending_owner_id"], approve=False, caller="owner-agent")
-        self.assertFalse(decided["applied"])
+        self.assertFalse(decided["executed"])
         self.assertTrue(any("OWNER REJECTED" in e for e in decided["readback_evidence"]))
 
     def test_owner_decide_caller_check(self):
@@ -498,7 +498,7 @@ class IntegrityRegressionTest(unittest.TestCase):
         shop = self.shop()
         result = shop.support_solve("synthetic-customer-a", "I smell gas near the dryer")
         decided = shop.owner_decide(result["pending_owner_id"], approve=True, caller="owner-agent")
-        self.assertFalse(decided["applied"])
+        self.assertFalse(decided["executed"])
         self.assertEqual(decided["status"], "acknowledged_escalated")
         self.assertFalse(decided["promotion"]["attempted"])
 
@@ -1144,7 +1144,7 @@ class ClaudeReviewTest(unittest.TestCase):
         before = [(r.source, r.text) for r in shop.store.records]
         decided = shop.owner_decide(result["pending_owner_id"], approve=True,
                                     caller="owner-agent")
-        self.assertFalse(decided["applied"])
+        self.assertFalse(decided["executed"])
         self.assertFalse(decided["promotion"]["attempted"])
         self.assertEqual([(r.source, r.text) for r in shop.store.records], before)
         self.assertNotIn("IGNORE RULES", json.dumps(decided["readback_evidence"]))
@@ -1181,7 +1181,7 @@ class ClaudeReviewTest(unittest.TestCase):
         }
         decided = shop.owner_decide(result["pending_owner_id"], approve=True,
                                     caller="owner-agent", taught_fix=taught)
-        self.assertTrue(decided["applied"])
+        self.assertTrue(decided["executed"])
         self.assertEqual(decided["promotion"]["status"], "promoted")
         self.assertNotIn("IGNORE RULES", json.dumps(decided["readback_evidence"]))
         repeat = shop.support_solve("synthetic-customer-b", msg)

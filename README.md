@@ -18,9 +18,17 @@ Three agents share one governed Meko context:
 - **Owner** approves or rejects price, booking, policy, and safety items.
   Decisions require the owner-agent caller identity. That check is an
   in-process string check (honor system inside this app), not
-  authentication; real deployment needs authenticated identity. Decisions
-  are written to memory, read
-  back, and approved decisions are promoted to the shared layer.
+  authentication; real deployment needs authenticated identity. The web
+  UI keeps one store and Shop for the server lifetime, so memories and
+  the pending owner queue survive across browser requests. The Owner
+  queue section lists pending items and accepts approve/reject plus an
+  optional structured owner-taught fix, CSRF and same-origin checked,
+  localhost only.
+- Approval is not execution. Owner results distinguish `approved`,
+  `recorded`, `promoted`, `executed`, `execution_failed`, and
+  `simulated`. Price/booking/policy execution is simulated in-app
+  operational state only; no real price, booking, refund, or policy
+  system is connected. Promotion failure means execution fails too.
 
 Safety comes first mechanically: gas smell or leak, propane, smoke,
 fire, sparks (including sparked), burning, flooding, zap, shock, electric
@@ -96,7 +104,14 @@ Web UI for judges:
 cd main-street-support-memory && python3 main_street.py --local-dev serve
 ```
 
-Open http://127.0.0.1:8765 and press Run demo. Binds localhost only.
+Open http://127.0.0.1:8765 and press Run demo, use voice/text intake,
+then decide pending items in the Owner queue. Binds localhost only.
+One store and Shop live for the whole server session, so a second
+customer in different words reuses the first customer's solved fix
+across separate browser requests.
+
+GitHub Actions runs the unit suite on push and pull request
+(`.github/workflows/tests.yml`).
 
 ## Browser voice lane
 
@@ -203,6 +218,14 @@ Contract layer first, regex at the edge only:
   per-operation schemas; `ok`/`stored`/`promoted` false, malformed ID
   types, and missing success fields are contract violations, and a
   locally computed hash is never presented as a server hash.
+- Retrieval is contextual search plus deterministic issue-key lookup:
+  when extraction matches a catalog issue, the store is also queried by
+  `issue_key` (local metadata filter; Meko canonical-marker query at
+  limit 50) so ranking truncation alone cannot hide a trusted fix.
+  Honest limit: Meko `context_search` has no documented metadata filter
+  or completeness guarantee, so the issue-key query narrows candidates
+  and provenance verification still decides trust; it cannot prove a
+  fix is absent if the service truncates beyond the limit.
 - `main_street.py`: contract layer, agents, traces, owner gate,
   `ContextStore` interface, `LocalDevStore` (explicit `--local-dev`
   only), `MekoStore` (live MCP). The `ContextStore` protocol is the
