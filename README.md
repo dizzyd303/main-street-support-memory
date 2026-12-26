@@ -48,11 +48,17 @@ Held pins 1-3, wired in Shop and the page: (1) context authority
 gate: every memory/knowledge read passes one typed gate with explicit
 level (`refused`, `evidence_only`, `trusted_fix`, `owner_confirmed`);
 knowledge is evidence only, forged or writer-mismatched memory is
-refused with a receipted reason in the gate log. (2) Fulfillment
+refused with a receipted reason in the gate log, and refused text
+never escapes downstream as display, trace, or stored evidence: the
+gate returns the permitted evidence set and every consumer uses it. (2) Fulfillment
 ledger: closure only when all five criteria are receipted (captured,
 authority checked, action taken, receipt recorded, customer outcome
 confirmed); owner decisions and fix delivery stay open, never
-"resolved", until the customer outcome receipt lands. (3) Attention
+"resolved", until the customer outcome receipt lands. The web UI
+carries a CSRF-checked customer-outcome confirmation form per open
+entry, bound to the entry's customer; customerless entries close
+administratively instead, distinctly labeled, with no customer
+receipt claimed. (3) Attention
 queue/panel manifest: owner queue ordered by attention need (safety
 first, then arrival), and a typed panel manifest names each panel's
 owner, inputs, action, and gate. Later held pins stay pinned, not
@@ -123,6 +129,16 @@ a grinding noise when it starts.", and returned
 `reused_prior_fix: true` with the canonical taught fix. That proves
 live taught-fix continuity across a fresh Shop process for that
 exact repeat wording.
+Soak evidence, Dec 26, 2026: an 81-case unseen-variant soak found
+and fixed 3 defects (grouped card digits passing Exa minimization,
+wrong-customer fulfillment confirmation, fixture-fine false hazard).
+A duration soak then ran 13 cycles, 3,707 cases, 55.2 minutes wall
+clock, local only, every duration cycle zero false accepts and zero
+false withholds; its probe found and fixed negation-scope,
+shocked-hazard, and HTTP error-status defects. Known growth limit:
+a long-lived Shop's gate log, traces, ledger, and pending queue grow
+unbounded (RSS 29 to 46 MB across the soak); a retention cap stays
+pinned work, not built.
 Paraphrase reuse is handled by mechanism, not a phrase list: after the hazard gate, support searches memory first and learns symptom vocabulary from the trusted confirmation record's structured symptom groups, bound to equipment and polarity, then classifies. "Dishwasher grinding at start, what do I check?" therefore reaches the taught fix in a fresh Shop; hazard evidence still escalates before any search or reuse.
 
 ## Run it
@@ -156,7 +172,7 @@ accumulate duplicate scripted pending owner requests; demo requests
 carry a stable demo source tag and deduplication touches only those,
 never interactive customer requests.
 
-144 unit tests pass locally with the command above. No CI workflow is
+154 unit tests pass locally with the command above. No CI workflow is
 currently enabled.
 
 ## Browser voice lane

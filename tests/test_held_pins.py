@@ -67,11 +67,17 @@ class FulfillmentLedgerTest(unittest.TestCase):
             s.close_fulfillment(proposal["id"])
         self.assertEqual(s.fulfillment_status(proposal["id"])["status"],
                          "open")
-        # Proposal had no customer; confirmation closes all five.
-        closed = s.confirm_customer_outcome(
-            proposal["id"], "", "customer confirmed outcome")
-        self.assertEqual(closed["status"], "closed")
-        self.assertEqual(closed["missing"], [])
+        # Proposal had no customer: no customer receipt can be
+        # claimed; administrative closure is distinct.
+        with self.assertRaises(PermissionError):
+            s.confirm_customer_outcome(proposal["id"], "", "confirmed")
+        closed = s.close_customerless_administrative(
+            proposal["id"], caller="owner-agent",
+            receipt="administrative closure, no customer bound")
+        self.assertEqual(closed["status"], "closed_administrative")
+        self.assertEqual(closed["closure_basis"],
+                         "administrative_customerless")
+        self.assertNotIn("customer_outcome_confirmed", closed["receipts"])
         self.assertEqual(len(closed["receipt_history"]), 5)
 
     def test_reuse_open_until_customer_confirms(self):

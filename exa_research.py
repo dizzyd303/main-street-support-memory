@@ -110,10 +110,12 @@ def minimize_query(raw: str) -> str:
             raise ResearchError(
                 f"research query refused: private-context marker {marker!r}; "
                 "general synthetic support questions only")
-    # Digit sequences grouped by spaces/dashes (card/account shapes):
-    # 13+ digits is a private identifier, refuse outright; shorter
-    # grouped sequences are stripped like phone/long-digit runs.
-    for match in re.finditer(r"\b\d[\d -]{5,}\d\b", raw):
+    # Digit sequences grouped by spaces, dashes, slashes, dots, or a
+    # mix (card/account shapes): 13+ digits is a private identifier,
+    # refuse outright; shorter grouped sequences are stripped like
+    # phone/long-digit runs.
+    grouped = r"\b\d+(?:[ /.\-]\d+)+\b"
+    for match in re.finditer(grouped, raw):
         digits = sum(ch.isdigit() for ch in match.group(0))
         if digits >= 13:
             raise ResearchError(
@@ -123,7 +125,7 @@ def minimize_query(raw: str) -> str:
     cleaned = _EMAIL.sub(" ", raw)
     cleaned = _URL.sub(" ", cleaned)
     cleaned = _PHONE.sub(" ", cleaned)
-    cleaned = re.sub(r"\b\d[\d -]{5,}\d\b",
+    cleaned = re.sub(grouped,
                      lambda m: " " if sum(c.isdigit() for c in m.group(0)) >= 7
                      else m.group(0), cleaned)
     cleaned = _LONG_DIGITS.sub(" ", cleaned)

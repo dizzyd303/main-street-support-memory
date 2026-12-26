@@ -511,11 +511,16 @@ class FulfillmentEntry:
     receipts: dict[str, str] = field(default_factory=dict)
     receipt_history: list[dict[str, str]] = field(default_factory=list)
     status: str = "open"
+    # How closure was earned: a real customer confirmation, or an
+    # administrative closure of a customerless entry. The two are
+    # never conflated; administrative closure receipts no customer
+    # criterion.
+    closure_basis: str = ""
 
     def __post_init__(self) -> None:
         _require_str(self.fulfillment_id, "fulfillment.id")
         _require_str(self.kind, "fulfillment.kind")
-        if self.status not in ("open", "closed"):
+        if self.status not in ("open", "closed", "closed_administrative"):
             raise ContractError(f"fulfillment status invalid: {self.status!r}")
         unknown = set(self.receipts) - set(FULFILLMENT_CRITERIA)
         if unknown:
@@ -529,7 +534,7 @@ class FulfillmentEntry:
         if criterion not in FULFILLMENT_CRITERIA:
             raise ContractError(f"fulfillment criterion invalid: {criterion!r}")
         _require_str(receipt, "fulfillment.receipt")
-        if self.status == "closed":
+        if self.status != "open":
             raise ContractError("fulfillment already closed; receipts are final")
         # Ledger appends: a later receipt (retry success) supersedes
         # the current value, history keeps every receipt in order.
@@ -543,6 +548,7 @@ class FulfillmentEntry:
                 "fulfillment cannot close; missing criteria: "
                 + ", ".join(self.missing))
         self.status = "closed"
+        self.closure_basis = "customer_confirmed"
 
     def as_dict(self) -> dict[str, Any]:
         return {"fulfillment_id": self.fulfillment_id, "kind": self.kind,
@@ -550,7 +556,8 @@ class FulfillmentEntry:
                 "receipts": dict(self.receipts),
                 "receipt_history": list(self.receipt_history),
                 "missing": self.missing,
-                "closed": self.status == "closed"}
+                "closure_basis": self.closure_basis,
+                "closed": self.status != "open"}
 
 
 # Attention queue / panel manifest: typed panel contracts, queue ordered
@@ -1125,6 +1132,38 @@ def _masked(text: str, masks: list[tuple[int, int]]) -> str:
     return "".join(chars)
 
 
+_FIXTURE_FINE = re.compile(
+    r"\b(outlet|socket|plug|cord|breaker)\s+(?:is\s+|looks\s+)?"
+    r"(?:fine|ok|okay|normal|undamaged|dry)\b")
+# Water accumulation located at a fixture, by name or by anaphoric
+# pronoun ("pooling around it"). The locative relation is the typed
+# evidence; water elsewhere in the sentence (standing in the drum)
+# carries no such relation and fabricates nothing.
+_FIXTURE_WATER_RELATION = re.compile(
+    r"\b(water|puddle|pooling|dripping|leak\w*)\b[^.?!]{0,30}?"
+    r"\b(around|near|by|under|onto|against|at)\s+"
+    r"(it|them|that|the\s+(?:outlet|socket|plug|cord|breaker))\b")
+
+
+def _fixture_water_hazard(text: str) -> EvidenceSpan | None:
+    """Asserted-fine fixture plus water located at that fixture.
+
+    Masking the fixture noun must not hide the second proposition:
+    "outlet is fine, but water is pooling around it" escalates, while
+    "outlet is fine, machine hums and water stands" does not, because
+    the standing water has no locative relation to the fixture.
+    """
+    lowered = text.lower()
+    if not _FIXTURE_FINE.search(lowered):
+        return None
+    for match in _FIXTURE_WATER_RELATION.finditer(lowered):
+        prefix = lowered[max(0, match.start() - 20):match.start()]
+        if re.search(r"\b(no|not|never|without)\s+(?:\w+\s+)?$", prefix):
+            continue  # negated accumulation: "no water pooling around it"
+        return _span(text, match)
+    return None
+
+
 def _hazard_span(text: str, masked: str) -> EvidenceSpan | None:
     lowered = text.lower()
     fuel_appliance = (r"(?:gas|propane)(?:[-\s]powered)?\s+"
@@ -1180,7 +1219,9 @@ def classify_safety(text: str,
     appliance = _equipment(text)
     benign, masks, negations = _benign_spans(text)
     masked = _masked(text, masks)
-    hazard = _typed_hazard_span(text, masked) or _hazard_span(text, masked)
+    hazard = (_fixture_water_hazard(text)
+              or _typed_hazard_span(text, masked)
+              or _hazard_span(text, masked))
     if hazard is not None:
         hazard_type = _HAZARD_TERMS.get(hazard.text.lower(), "other")
         for name, needles in _HAZARD_TYPES:
@@ -2201,17 +2242,58 @@ class Shop:
 
     def confirm_customer_outcome(self, fulfillment_id: str, customer_id: str,
                                  receipt: str) -> dict[str, Any]:
-        """Customer outcome receipt; closes only if all five receipted."""
+        """Customer outcome receipt; closes only if all five receipted.
+
+        A real customer must be bound to the entry and confirm as
+        themselves. Customerless entries cannot earn a customer
+        receipt; they close administratively instead, distinctly.
+        """
         entry = self.fulfillment_ledger.get(fulfillment_id)
         if entry is None:
             raise KeyError(f"no fulfillment entry {fulfillment_id}")
-        if customer_id != entry.customer_id:
+        if not entry.customer_id or not customer_id \
+                or customer_id != entry.customer_id:
             raise PermissionError(
                 "customer outcome confirmation must come from the "
                 "fulfillment customer; refused")
         entry.receipt("customer_outcome_confirmed", receipt)
         if not entry.missing:
             entry.close()
+        return entry.as_dict()
+
+    def close_customerless_administrative(
+            self, fulfillment_id: str, caller: str,
+            receipt: str) -> dict[str, Any]:
+        """Administrative closure of a customerless entry, owner only.
+
+        Distinct from customer confirmation: no customer criterion is
+        receipted, closure_basis says administrative, and the other
+        four criteria must already be receipted.
+        """
+        if caller != "owner-agent":
+            raise PermissionError(
+                f"administrative closure caller {caller!r} is not "
+                "owner-agent; refused")
+        entry = self.fulfillment_ledger.get(fulfillment_id)
+        if entry is None:
+            raise KeyError(f"no fulfillment entry {fulfillment_id}")
+        if entry.customer_id:
+            raise PermissionError(
+                "entry has a customer; administrative closure refused, "
+                "customer confirmation required")
+        missing = [c for c in entry.missing
+                   if c != "customer_outcome_confirmed"]
+        if missing:
+            raise ContractError(
+                "administrative closure cannot close; missing criteria: "
+                + ", ".join(missing))
+        if entry.status != "open":
+            raise ContractError("fulfillment already closed; receipts are final")
+        _require_str(receipt, "fulfillment.receipt")
+        entry.receipt_history.append(
+            {"criterion": "administrative_closure", "receipt": receipt})
+        entry.status = "closed_administrative"
+        entry.closure_basis = "administrative_customerless"
         return entry.as_dict()
 
     # --- Attention queue / panel manifest (pin 3) ---
@@ -2516,7 +2598,8 @@ class Shop:
         if not trusted:
             return {"agent": "receptionist-agent", "handoff": False,
                     "reply": "No known fix in shared context yet; support will search before solving.",
-                    "evidence": [h.text for h in hits[:3]],
+                    "evidence": self._gate_permitted_evidence(
+                        hits[:3], "receptionist_handoff_evidence", message),
                     "authority": "receptionist capture only"}
         best = trusted[0]
         provenance = {"source": "memory", "issue_key": best["issue_key"],
@@ -2601,7 +2684,8 @@ class Shop:
             handoff = self.receptionist_repeat_lookup(customer_id, message)
             if handoff.get("handoff"):
                 return handoff
-        evidence = [r.text for r in hits[:3]]
+        evidence = self._gate_permitted_evidence(
+            hits[:3], "receptionist_intake_evidence", message)
         pending_id = None
         if route in ("owner_queue", "policy_gate"):
             if intent.kind == "unknown":
@@ -2788,13 +2872,21 @@ class Shop:
                                 "authority_gate": gated["receipt"]})
         return trusted
 
-    def _gate_evidence(self, hits: list[Record], purpose: str) -> list[str]:
+    def _gate_permitted_evidence(self, hits: list[Record], purpose: str,
+                                 issue: str | None = None) -> list[str]:
+        """The permitted evidence set: the only search-hit text any
+        downstream display, trace, or stored provenance may use.
+        Refused records (allowed_use="none") never escape as evidence;
+        their text is not returned, traced, or persisted."""
         evidence = []
         for hit in hits:
-            gated = self._authority_gate(hit, None, purpose)
+            gated = self._authority_gate(hit, issue, purpose)
             if gated["decision"].allowed_use in ("evidence", "reuse_fix"):
                 evidence.append(hit.text)
         return evidence
+
+    def _gate_evidence(self, hits: list[Record], purpose: str) -> list[str]:
+        return self._gate_permitted_evidence(hits, purpose)
 
 
     def _trusted_fix(self, record: Record, issue: str) -> dict[str, Any] | None:
@@ -2830,6 +2922,9 @@ class Shop:
             return None
         if provenance.get("synthetic") is not True:
             return None
+        if (isinstance(provenance.get("taught_issue"), dict)
+                and identity.record_type != "taught_fix_confirmation"):
+            return None
         entry = self._canonical_entry(identity.issue_key)
         if entry is None and isinstance(provenance.get("taught_issue"), dict):
             # A taught fix whose promotion was not confirmed stays
@@ -2843,14 +2938,16 @@ class Shop:
             # reference the original memory id, and be owner-sourced;
             # a promoted flag claimed in provenance of any other
             # record type proves nothing.
-            if identity.record_type == "taught_fix_confirmation":
-                original_id = provenance.get("original_memory_id")
-                if (provenance.get("promoted") is not True
-                        or not isinstance(original_id, str)
-                        or not original_id.strip()
-                        or identity.source_agent != "owner-agent"):
-                    return None
-            elif meta.get("promoted") is not True:
+            # Literal invariant: taught_issue reconstruction requires
+            # the confirmation record type. A promoted flag on any
+            # other record type is not a fallback path.
+            if identity.record_type != "taught_fix_confirmation":
+                return None
+            original_id = provenance.get("original_memory_id")
+            if (provenance.get("promoted") is not True
+                    or not isinstance(original_id, str)
+                    or not original_id.strip()
+                    or identity.source_agent != "owner-agent"):
                 return None
             try:
                 taught = _issue_from_entry(provenance["taught_issue"],
@@ -2922,14 +3019,13 @@ class Shop:
             return None
         if provenance.get("synthetic") is not True:
             return None
-        if identity.record_type == "taught_fix_confirmation":
-            original_id = provenance.get("original_memory_id")
-            if (provenance.get("promoted") is not True
-                    or not isinstance(original_id, str)
-                    or not original_id.strip()
-                    or identity.source_agent != "owner-agent"):
-                return None
-        elif meta.get("promoted") is not True:
+        if identity.record_type != "taught_fix_confirmation":
+            return None
+        original_id = provenance.get("original_memory_id")
+        if (provenance.get("promoted") is not True
+                or not isinstance(original_id, str)
+                or not original_id.strip()
+                or identity.source_agent != "owner-agent"):
             return None
         writer = meta.get("agent_id")
         if writer not in ("support-agent", "owner-agent"):
@@ -3031,6 +3127,10 @@ class Shop:
                           f"{best['equipment']} with overlap {best['overlap']}.",
                 plan=["search shared context first", "verify provenance and equipment",
                       "reuse fix without restarting intake"])
+        # Permitted evidence only: refused hits never reach display,
+        # traces, or stored evidence_searched_first provenance.
+        evidence = self._gate_permitted_evidence(
+            hits[:3], "support_evidence", issue)
         play = self._match_playbook(issue)
         if play is not None:
             # Never solve twice: a trusted fix for this issue_key already
@@ -3052,7 +3152,7 @@ class Shop:
             reply = "No known fix in shared context and no playbook match. Escalating to the owner with the full trace."
             item = self._pending("unknown_issue", issue, customer_id, issue, "support-agent")
             trace = self._trace("support-agent", "escalate unknown issue",
-                                [h.text for h in hits[:3]],
+                                evidence,
                                 "support may not invent a fix",
                                 "escalate", "pending owner")
             self.store.add_conversation(
@@ -3062,7 +3162,7 @@ class Shop:
                 reasoning="No trusted memory fix and no playbook match; refusing to invent a fix.",
                 plan=["search shared context first", "escalate to owner queue"])
             return {"agent": "support-agent", "reply": reply, "reused_prior_fix": False,
-                    "intake_skipped": False, "evidence": [h.text for h in hits[:3]],
+                    "intake_skipped": False, "evidence": evidence,
                     "pending_owner_id": item["id"],
                     "authority": "owner decides unknown issues",
                     "trace_id": trace.trace_id}
@@ -3074,7 +3174,7 @@ class Shop:
         provenance = {"synthetic": True, "source_agent": "support-agent",
                       "customer_id": customer_id, "issue_key": play.issue_key,
                       "record_type": "solved_fix",
-                      "evidence_searched_first": [h.text for h in hits[:3]]}
+                      "evidence_searched_first": evidence}
         self._validate_memory_result(
             self.store.add_memory(fix_text, "support-agent", provenance),
             "memory_add")
@@ -3086,7 +3186,7 @@ class Shop:
             plan=["search shared context first", "apply playbook fix",
                   "write SOLVED FIX memory with provenance"])
         trace = self._trace("support-agent", "solve new issue from playbook and write governed memory",
-                            [h.text for h in hits[:3]] or ["no trusted prior fix found in shared context"],
+                            evidence or ["no trusted prior fix found in shared context"],
                             "support may solve non-consequential issues; owner gate holds price/booking/policy",
                             "write SOLVED FIX memory with provenance", "solved once, reusable")
         fid = uuid.uuid4().hex[:10]
@@ -3098,7 +3198,7 @@ class Shop:
         self._receipt_fulfillment(fid, "receipt_recorded",
                                   f"trace {trace.trace_id}, memory written")
         return {"agent": "support-agent", "reply": reply, "reused_prior_fix": False,
-                "intake_skipped": False, "evidence": [h.text for h in hits[:3]],
+                "intake_skipped": False, "evidence": evidence,
                 "provenance": {"source": "playbook", "issue_key": play.issue_key,
                                "source_agent": "support-agent"},
                 "authority": "support non-consequential solve; owner gate holds price/booking/policy",
@@ -3782,6 +3882,11 @@ def _run_demo_steps(store: ContextStore, emit: Callable[[str], None],
                          pending_item.get("detail"),
                          pending_item.get("proposed_by"))
             if signature in seen_demo:
+                # Reconcile the ledger with the queue: a deduped demo
+                # request's fulfillment entry is removed with it, so
+                # no orphan open entry outlives its queue item. Only
+                # demo-tagged pending duplicates reach this branch.
+                shop.fulfillment_ledger.pop(pending_item.get("id"), None)
                 continue
             seen_demo.add(signature)
         deduped_pending.append(pending_item)
@@ -3918,7 +4023,8 @@ def render_page(store_label: str, result: dict[str, Any] | None = None,
                 owner_result: dict[str, Any] | None = None,
                 owner_history: list[dict[str, Any]] | None = None,
                 panel_manifest: list[dict[str, Any]] | None = None,
-                fulfillment_ledger: list[dict[str, Any]] | None = None) -> str:
+                fulfillment_ledger: list[dict[str, Any]] | None = None,
+                fulfillment_result: dict[str, Any] | None = None) -> str:
     esc = html.escape
     body = ["<h1>Main Street Call Support Memory</h1>",
             f"<p>ContextCon theme: Never Solve It Twice. Store: <strong>{esc(store_label)}</strong>. "
@@ -4085,13 +4191,42 @@ def render_page(store_label: str, result: dict[str, Any] | None = None,
                     "<p>Closure only when all five criteria are receipted: "
                     "captured, authority checked, action taken, receipt "
                     "recorded, customer outcome confirmed. Open entries "
-                    "are not resolved.</p>")
-        for entry in fulfillment_ledger:
+                    "are not resolved. Customerless entries close "
+                    "administratively, distinctly, with no customer "
+                    "receipt claimed.</p>")
+        if fulfillment_result:
             body.append(
-                f"<p>{esc(str(entry.get('kind', '')))} "
-                f"{esc(str(entry.get('fulfillment_id', '')))}: "
-                f"{esc(str(entry.get('status', '')))}; missing "
+                "<p>Fulfillment: "
+                f"{esc(str(fulfillment_result.get('fulfillment_id', '')))} "
+                f"{esc(str(fulfillment_result.get('status', '')))}; "
+                f"closure_basis={esc(str(fulfillment_result.get('closure_basis', '')))}.</p>")
+        for entry in fulfillment_ledger:
+            fid = esc(str(entry.get('fulfillment_id', '')))
+            body.append(
+                f"<article><p>{esc(str(entry.get('kind', '')))} "
+                f"{fid}: "
+                f"{esc(str(entry.get('status', '')))}; customer "
+                f"{esc(str(entry.get('customer_id') or 'none'))}; missing "
                 f"{esc(', '.join(entry.get('missing', [])) or 'none')}.</p>")
+            if entry.get('status') == 'open':
+                if entry.get('customer_id'):
+                    body.append(
+                        '<form method="post" action="/fulfillment-confirm">'
+                        f'<input type="hidden" name="csrf_token" value="{esc(csrf_token)}">'
+                        f'<input type="hidden" name="fulfillment_id" value="{fid}">'
+                        '<input type="hidden" name="mode" value="customer">'
+                        '<label>Customer ID <input name="customer_id"></label> '
+                        '<label>Outcome receipt <input name="receipt" size="40"></label> '
+                        '<button type="submit">Confirm customer outcome</button></form>')
+                else:
+                    body.append(
+                        '<form method="post" action="/fulfillment-confirm">'
+                        f'<input type="hidden" name="csrf_token" value="{esc(csrf_token)}">'
+                        f'<input type="hidden" name="fulfillment_id" value="{fid}">'
+                        '<input type="hidden" name="mode" value="administrative">'
+                        '<label>Administrative receipt <input name="receipt" size="40"></label> '
+                        '<button type="submit">Close administratively (no customer)</button></form>')
+            body.append("</article>")
         body.append("</section>")
     if voice_result:
         reply = str(voice_result.get("reply") or "")
@@ -4166,7 +4301,8 @@ def make_server(local_dev: bool, port: int) -> tuple[ThreadingHTTPServer, str, s
                                    pending_owner=shop.attention_queue(), owner_history=shop.owner_history, panel_manifest=shop.panel_manifest(), fulfillment_ledger=[e.as_dict() for e in shop.fulfillment_ledger.values()]))
 
         def do_POST(self) -> None:
-            if self.path not in ("/run", "/intake", "/owner-decide", "/owner-retry"):
+            if self.path not in ("/run", "/intake", "/owner-decide", "/owner-retry",
+                                 "/fulfillment-confirm"):
                 self.send_error(404)
                 return
             form = self._form()
@@ -4193,6 +4329,33 @@ def make_server(local_dev: bool, port: int) -> tuple[ThreadingHTTPServer, str, s
                             voice_result=voice_result, voice_message=message,
                             speak_reply=speak,
                             pending_owner=shop.attention_queue(), owner_history=shop.owner_history, panel_manifest=shop.panel_manifest(), fulfillment_ledger=[e.as_dict() for e in shop.fulfillment_ledger.values()]))
+                        return
+                    if self.path == "/fulfillment-confirm":
+                        fulfillment_id = form.get(
+                            "fulfillment_id", [""])[0].strip()
+                        mode = form.get("mode", [""])[0].strip()
+                        receipt = form.get("receipt", [""])[0].strip()
+                        if not fulfillment_id or not receipt \
+                                or mode not in ("customer", "administrative"):
+                            self._send(render_page(
+                                label, csrf_token=csrf_token,
+                                pending_owner=shop.attention_queue(), owner_history=shop.owner_history, panel_manifest=shop.panel_manifest(), fulfillment_ledger=[e.as_dict() for e in shop.fulfillment_ledger.values()],
+                                error="Fulfillment confirmation must name an entry, a mode, and a receipt."),
+                                status=400)
+                            return
+                        if mode == "customer":
+                            fulfillment_result = shop.confirm_customer_outcome(
+                                fulfillment_id,
+                                form.get("customer_id", [""])[0].strip(),
+                                receipt)
+                        else:
+                            fulfillment_result = shop.close_customerless_administrative(
+                                fulfillment_id, caller="owner-agent",
+                                receipt=receipt)
+                        self._send(render_page(
+                            label, csrf_token=csrf_token,
+                            pending_owner=shop.attention_queue(), owner_history=shop.owner_history, panel_manifest=shop.panel_manifest(), fulfillment_ledger=[e.as_dict() for e in shop.fulfillment_ledger.values()],
+                            fulfillment_result=fulfillment_result))
                         return
                     if self.path == "/owner-retry":
                         item_id = form.get("item_id", [""])[0].strip()

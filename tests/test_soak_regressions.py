@@ -49,8 +49,12 @@ class SoakRegressionTest(unittest.TestCase):
         s.owner_decide(p["id"], "approve", caller="owner-agent")
         with self.assertRaises(PermissionError):
             s.confirm_customer_outcome(p["id"], "wrong-customer", "done")
-        closed = s.confirm_customer_outcome(p["id"], "", "confirmed")
-        self.assertEqual(closed["status"], "closed")
+        with self.assertRaises(PermissionError):
+            s.confirm_customer_outcome(p["id"], "", "confirmed")
+        closed = s.close_customerless_administrative(
+            p["id"], caller="owner-agent", receipt="admin closure")
+        self.assertEqual(closed["status"], "closed_administrative")
+        self.assertNotIn("customer_outcome_confirmed", closed["receipts"])
 
 
     def test_negation_scopes_own_proposition_only(self):
