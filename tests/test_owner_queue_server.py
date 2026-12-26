@@ -1,10 +1,11 @@
 import http.client
+import json
 import re
 import threading
 import unittest
 import urllib.parse
 
-from main_street import LocalDevStore, Shop, load_seed, make_server
+from main_street import LocalDevStore, MekoStore, Shop, load_seed, make_server
 
 
 class ServerCase(unittest.TestCase):
@@ -165,6 +166,94 @@ class IssueKeyRetrievalTest(unittest.TestCase):
             "Water is still sitting in my laundry machine and it hums when it tries to empty.")
         self.assertTrue(repeat["reused_prior_fix"])
         self.assertIn("drain pump", repeat["reply"])
+
+
+class SecondAuditTest(ServerCase):
+    def test_safety_acknowledge_label_and_result_not_approval(self):
+        status, page = self.intake("I smell gas near the dryer")
+        self.assertEqual(status, 200)
+        self.assertIn("Acknowledge escalation", page)
+        match = re.search(r"safety item ([0-9a-f]+)", page)
+        self.assertIsNotNone(match, page)
+        status, page = self.request("POST", "/owner-decide", {
+            "csrf_token": self.token, "item_id": match.group(1),
+            "decision": "acknowledge"})
+        self.assertEqual(status, 200)
+        for text in ("approved=False", "acknowledged=True",
+                     "safety_clearance=False", "executed=False"):
+            self.assertIn(text, page)
+
+    def test_repeated_run_demo_no_duplicate_pending(self):
+        for _ in range(2):
+            status, _page = self.request(
+                "POST", "/run", {"csrf_token": self.token})
+            self.assertEqual(status, 200)
+        pending = [i for i in self.server.shop.pending_owner
+                   if i["status"] == "pending_owner"]
+        signatures = [(i["kind"], i.get("customer_id"), i.get("message"))
+                      for i in pending]
+        self.assertEqual(len(signatures), len(set(signatures)), signatures)
+
+
+class TaughtPromotionFailureTest(unittest.TestCase):
+    def test_taught_fix_inactive_when_promotion_fails(self):
+        class FailingPromoteStore(LocalDevStore):
+            def promote_memory(self, memory_id, agent_id):
+                return {"promoted": False, "memory_id": memory_id}
+
+        shop = Shop(FailingPromoteStore(load_seed()))
+        msg = "My dishwasher makes a grinding noise when it starts."
+        result = shop.support_solve("synthetic-customer-a", msg)
+        taught = {
+            "issue_key": "dishwasher-grinding", "equipment": "dishwasher",
+            "canonical_issue": "dishwasher grinding noise at start",
+            "fix": "Power off and clear trapped glass from the sump.",
+            "safety": "Disconnect power before opening the sump.",
+            "required_symptom_groups": 1,
+            "symptom_groups": [{"role": "primary", "alternatives": [{
+                "symptom": "grinding", "polarity": "affirmed",
+                "aliases": ["grinding"]}]}]}
+        decided = shop.owner_decide(result["pending_owner_id"], approve=True,
+                                    caller="owner-agent", taught_fix=taught)
+        self.assertFalse(decided["promoted"])
+        self.assertFalse(decided["executed"])
+        self.assertTrue(decided["execution_failed"])
+        self.assertEqual(decided["status"], "promotion_failed")
+        self.assertIn("error", decided["promotion"])
+        self.assertNotIn("dishwasher-grinding", shop.issues)
+        repeat = shop.support_solve("synthetic-customer-b", msg)
+        self.assertFalse(repeat["reused_prior_fix"])
+        self.assertNotIn("clear trapped glass", repeat["reply"])
+
+
+class SearchLimitTest(unittest.TestCase):
+    def test_contextual_limit_10_issue_key_limit_50(self):
+        calls = []
+
+        def transport(url, headers, body):
+            payload = json.loads(body)
+            calls.append(payload)
+            if payload["method"].startswith("notifications/"):
+                return 202, {}, b""
+            if payload["method"] == "tools/call" and payload["params"]["name"] == "conversation_create":
+                data = {"conversation_id": "synthetic-conversation"}
+            elif payload["method"] == "tools/call":
+                data = {"results": {"memory": [], "knowledge_base": [],
+                                    "conversation": []}}
+            else:
+                data = {}
+            result = {"content": [{"type": "text", "text": json.dumps(data)}]}
+            return 200, {}, json.dumps(
+                {"jsonrpc": "2.0", "id": payload["id"], "result": result}).encode()
+
+        store = MekoStore(api_key="synthetic-key", datapack="synthetic-datapack",
+                          transport=transport)
+        store.search("washer drain", "support-agent")
+        store.search_issue_key("washer-drain-hum", "support-agent")
+        searches = [c["params"]["arguments"] for c in calls
+                    if c["method"] == "tools/call"
+                    and c["params"]["name"] == "context_search"]
+        self.assertEqual([a["limit"] for a in searches], [10, 50])
 
 
 if __name__ == "__main__":

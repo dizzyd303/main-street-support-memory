@@ -108,7 +108,8 @@ Open http://127.0.0.1:8765 and press Run demo, use voice/text intake,
 then decide pending items in the Owner queue. Binds localhost only.
 One store and Shop live for the whole server session, so a second
 customer in different words reuses the first customer's solved fix
-across separate browser requests.
+across separate browser requests. Repeated Run demo submissions do not
+accumulate duplicate pending owner requests.
 
 GitHub Actions runs the unit suite on push and pull request
 (`.github/workflows/tests.yml`).
@@ -204,12 +205,17 @@ Contract layer first, regex at the edge only:
   Python-literal read path remains only because live Meko returned
   provenance as a string repr, and new writes carry canonical fields.
 - Owner approval never promotes raw customer text. Unknown, clarification,
-  and safety items acknowledge or reject with no shared-memory write.
+  and safety items acknowledge or reject with no shared-memory write;
+  acknowledgement is not approval and never safety clearance
+  (`acknowledged=true`, `approved=false`, `safety_clearance=false`,
+  `executed=false`). Price, booking, and policy items approve or reject.
   An owner may resolve an unknown escalation with a validated structured
   taught fix (`taught_fix` Issue contract); only canonical catalog text
   is stored and promoted, and a repeat message reuses it. Structured
   consequential decisions store a canonical decision summary, not the
-  raw ask. Promotion is marked promoted only on a confirmed success
+  raw ask. A taught fix activates only after confirmed promotion; on
+  promotion failure it stays inactive with `executed=false` and
+  `execution_failed=true`. Promotion is marked promoted only on a confirmed success
   result; false or malformed promotion results fail loud as
   `promotion_failed`.
 - `seed.json` is strict schema version 2, validated at startup with exact
@@ -220,8 +226,9 @@ Contract layer first, regex at the edge only:
   locally computed hash is never presented as a server hash.
 - Retrieval is contextual search plus deterministic issue-key lookup:
   when extraction matches a catalog issue, the store is also queried by
-  `issue_key` (local metadata filter; Meko canonical-marker query at
-  limit 50) so ranking truncation alone cannot hide a trusted fix.
+  `issue_key` (local metadata filter; ordinary contextual search limit
+  10, Meko canonical-marker issue-key query explicitly at limit 50) so
+  ranking truncation alone cannot hide a trusted fix.
   Honest limit: Meko `context_search` has no documented metadata filter
   or completeness guarantee, so the issue-key query narrows candidates
   and provenance verification still decides trust; it cannot prove a

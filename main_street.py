@@ -1144,14 +1144,14 @@ class LocalDevStore:
                                     "synthetic": True}))
         self.conversations: list[dict[str, Any]] = []
 
-    def search(self, query: str, agent_id: str) -> list[Record]:
+    def search(self, query: str, agent_id: str, limit: int = 10) -> list[Record]:
         q = _terms(query)
         scored = []
         for rec in self.records:
             overlap = len(q & _terms(rec.text))
             if overlap:
                 scored.append(Record(rec.text, rec.source, float(overlap), dict(rec.metadata)))
-        return sorted(scored, key=lambda r: r.score, reverse=True)
+        return sorted(scored, key=lambda r: r.score, reverse=True)[:limit]
 
     def search_issue_key(self, issue_key: str, agent_id: str) -> list[Record]:
         """Deterministic lookup by structured issue_key metadata."""
@@ -1504,7 +1504,7 @@ class MekoStore:
                 f"Meko context_search source {source} status {status}; "
                 "refusing to treat a failed source as no prior fix")
 
-    def search(self, query: str, agent_id: str, limit: int = 50) -> list[Record]:
+    def search(self, query: str, agent_id: str, limit: int = 10) -> list[Record]:
         result = self._call_tool("context_search", self._args({
             "query": query, "agent_id": agent_id,
             "conversation_id": self._ensure_conversation(agent_id),
@@ -2322,6 +2322,10 @@ class Shop:
             return None
         entry = self._canonical_entry(identity.issue_key)
         if entry is None and isinstance(provenance.get("taught_issue"), dict):
+            # A taught fix whose promotion was not confirmed stays
+            # inactive: its stored record alone cannot reconstruct it.
+            if meta.get("promoted") is not True:
+                return None
             try:
                 taught = _issue_from_entry(provenance["taught_issue"],
                                            "memory.taught_issue", "playbook")
@@ -2519,6 +2523,7 @@ class Shop:
                             "owner approval required", "hold change",
                             "blocked pending owner approval")
         return {**item, "trace_id": trace.trace_id, "approved": False,
+                "acknowledged": False, "safety_clearance": False,
                 "recorded": False, "promoted": False, "executed": False,
                 "execution_failed": False, "simulated": True,
                 "authority": "owner approval required"}
@@ -2570,15 +2575,19 @@ class Shop:
                 memory_id = self._validate_memory_result(
                     self.store.add_memory(canonical_text, "owner-agent", provenance),
                     "memory_add")
-                self.issues[issue.issue_key] = issue
                 promotion = self._promote(memory_id)
-                item["status"] = "resolved_taught_fix"
+                promoted = promotion["status"] == "promoted"
+                if promoted:
+                    # Activation is conditional on confirmed promotion.
+                    self.issues[issue.issue_key] = issue
+                item["status"] = ("resolved_taught_fix" if promoted
+                                  else "promotion_failed")
                 trace = self._trace(
                     "owner-agent", f"owner-taught structured fix {issue.issue_key}",
                     [canonical_text], "owner only; structured fix, raw text not promoted",
                     "store canonical taught fix",
-                    "resolved with structured fix" if promotion["status"] == "promoted"
-                    else f"resolved locally; promotion failed loud: {promotion.get('error')}")
+                    "resolved with structured fix" if promoted
+                    else f"taught fix inactive; promotion failed loud: {promotion.get('error')}")
                 self.store.add_conversation(
                     "owner-agent", f"Resolve {kind} item {item_id}",
                     f"Owner taught structured fix {issue.issue_key}.",
@@ -2589,9 +2598,10 @@ class Shop:
                               "catalog text stored, raw customer text not promoted.",
                     plan=["validate taught Issue", "store canonical fix",
                           "promote structured memory"])
-                return {**item, "approved": True, "recorded": True,
-                        "promoted": promotion["status"] == "promoted",
-                        "executed": True, "execution_failed": False,
+                return {**item, "approved": True, "acknowledged": True,
+                        "safety_clearance": False, "recorded": True,
+                        "promoted": promoted,
+                        "executed": promoted, "execution_failed": not promoted,
                         "simulated": False, "trace_id": trace.trace_id,
                         "promotion": promotion,
                         "readback_evidence": [canonical_text],
@@ -2616,7 +2626,9 @@ class Shop:
                               "text; approval cannot promote it into shared memory.",
                     plan=["acknowledge or reject", "write no shared memory",
                           "promote nothing"])
-                return {**item, "approved": approve, "recorded": False,
+                return {**item, "approved": False,
+                        "acknowledged": approve, "safety_clearance": False,
+                        "recorded": False,
                         "promoted": False, "executed": False,
                         "execution_failed": False, "simulated": False,
                         "trace_id": trace.trace_id,
@@ -2675,7 +2687,8 @@ class Shop:
                 plan=["verify caller is owner-agent",
                       "write canonical decision memory",
                       "promote only confirmed structured decision"])
-            return {**item, "approved": approve, "recorded": True,
+            return {**item, "approved": approve, "acknowledged": False,
+                    "safety_clearance": False, "recorded": True,
                     "promoted": promoted, "executed": executed,
                     "execution_failed": execution_failed, "simulated": True,
                     "operations": self.operations,
@@ -2724,6 +2737,23 @@ def run_demo(store: ContextStore, emit: Callable[[str], None] = print,
     steps.append(("5 consequential price change proposed: owner gate blocks", proposal))
     steps.append(("6 owner approves: recorded, promoted, simulated execution",
                   shop.owner_decide(proposal["id"], approve=True, caller="owner-agent")))
+    # Repeated demo runs on a persistent server Shop must not accumulate
+    # duplicate scripted owner requests. Keep the earliest pending item
+    # for each identical signature; interactive items are preserved.
+    seen_pending: set[tuple[Any, ...]] = set()
+    deduped_pending: list[dict[str, Any]] = []
+    for pending_item in shop.pending_owner:
+        if pending_item.get("status") == "pending_owner":
+            signature = (pending_item.get("kind"),
+                         pending_item.get("customer_id"),
+                         pending_item.get("message"),
+                         pending_item.get("detail"),
+                         pending_item.get("proposed_by"))
+            if signature in seen_pending:
+                continue
+            seen_pending.add(signature)
+        deduped_pending.append(pending_item)
+    shop.pending_owner = deduped_pending
     artifact = shop.export_traces()
     steps.append(("7 decision traces exported as artifact, round trip verified", artifact))
     for title, result in steps:
@@ -2854,8 +2884,8 @@ def render_page(store_label: str, result: dict[str, Any] | None = None,
             f"<p>ContextCon theme: Never Solve It Twice. Store: <strong>{esc(store_label)}</strong>. "
             "Synthetic shop only.</p>",
             "<p><strong>Receptionist</strong> captures only. <strong>Support</strong> searches "
-            "memory before solving. <strong>Owner</strong> approves price, booking, policy, "
-            "and safety escalation.</p>",
+            "memory before solving. <strong>Owner</strong> approves price, booking, and policy; "
+            "safety and unknown items are acknowledged, never approved or cleared.</p>",
             '<form method="post" action="/run">'
             f'<input type="hidden" name="csrf_token" value="{esc(csrf_token)}">'
             '<button type="submit">Run demo</button></form>',
@@ -2886,7 +2916,7 @@ def render_page(store_label: str, result: dict[str, Any] | None = None,
                if item.get("status") == "pending_owner"]
     body.append("<section><h2>Owner queue</h2>"
                 "<p>Pending consequential, safety, and unknown items for "
-                "this server session. Approving records and promotes a "
+                "this server session. Approving a price, booking, or policy item records and promotes a "
                 "canonical decision; price/booking execution is simulated "
                 "in-app only, no real price or booking system is connected. "
                 "Owner identity here is the in-process owner-agent caller "
@@ -2895,6 +2925,8 @@ def render_page(store_label: str, result: dict[str, Any] | None = None,
         body.append(
             "<p>Owner decision: "
             f"approved={esc(str(owner_result.get('approved')))}, "
+            f"acknowledged={esc(str(owner_result.get('acknowledged')))}, "
+            f"safety_clearance={esc(str(owner_result.get('safety_clearance')))}, "
             f"recorded={esc(str(owner_result.get('recorded')))}, "
             f"promoted={esc(str(owner_result.get('promoted')))}, "
             f"executed={esc(str(owner_result.get('executed')))}, "
@@ -2906,6 +2938,11 @@ def render_page(store_label: str, result: dict[str, Any] | None = None,
         body.append("<p>No pending owner items.</p>")
     for item in pending:
         item_id = esc(str(item.get("id", "")))
+        acknowledge_only = item.get("kind") in (
+            "safety", "unknown_issue", "clarification", "unknown_intent")
+        positive_value = "acknowledge" if acknowledge_only else "approve"
+        positive_label = ("Acknowledge escalation" if item.get("kind") == "safety"
+                          else "Acknowledge" if acknowledge_only else "Approve")
         body.append(
             f"<article><h3>{esc(str(item.get('kind', '')))} item {item_id}</h3>"
             f"<p>Customer: {esc(str(item.get('customer_id') or 'none'))}. "
@@ -2915,7 +2952,7 @@ def render_page(store_label: str, result: dict[str, Any] | None = None,
             f'<input type="hidden" name="csrf_token" value="{esc(csrf_token)}">'
             f'<input type="hidden" name="item_id" value="{item_id}">'
             '<label>Decision <select name="decision">'
-            '<option value="approve">Approve</option>'
+            f'<option value="{positive_value}">{positive_label}</option>'
             '<option value="reject">Reject</option></select></label> '
             '<button type="submit">Submit owner decision</button>'
             "<details><summary>Optional owner-taught structured fix "
@@ -3037,11 +3074,11 @@ def make_server(local_dev: bool, port: int) -> tuple[ThreadingHTTPServer, str, s
                     if self.path == "/owner-decide":
                         item_id = form.get("item_id", [""])[0].strip()
                         decision = form.get("decision", [""])[0].strip()
-                        if decision not in ("approve", "reject") or not item_id:
+                        if decision not in ("approve", "acknowledge", "reject") or not item_id:
                             self._send(render_page(
                                 label, csrf_token=csrf_token,
                                 pending_owner=shop.pending_owner,
-                                error="Owner decision must name an item and approve or reject."),
+                                error="Owner decision must name an item and approve, acknowledge, or reject."),
                                 status=400)
                             return
                         taught_fix = None
@@ -3074,7 +3111,7 @@ def make_server(local_dev: bool, port: int) -> tuple[ThreadingHTTPServer, str, s
                                         "polarity": "affirmed",
                                         "aliases": aliases}]}]}
                         owner_result = shop.owner_decide(
-                            item_id, approve=decision == "approve",
+                            item_id, approve=decision in ("approve", "acknowledge"),
                             caller="owner-agent", taught_fix=taught_fix)
                         self._send(render_page(
                             label, csrf_token=csrf_token,
