@@ -5,7 +5,8 @@ import threading
 import unittest
 import urllib.parse
 
-from main_street import LocalDevStore, MekoStore, Shop, load_seed, make_server
+from main_street import (DEMO_PRICE_IDEMPOTENCY_KEY, LocalDevStore, MekoStore,
+                         Shop, load_seed, make_server, render_page, run_demo)
 
 
 class ServerCase(unittest.TestCase):
@@ -427,6 +428,116 @@ class FourthAuditRetryRouteTest(ServerCase):
         self.assertIn("executed=True", page)
         self.assertEqual(len(shop.operations["price"]), 1)
         self.assertFalse(shop.owner_history[-1]["retryable"])
+
+
+class FifthAuditReplayAndFormTest(unittest.TestCase):
+    """Retry refreshes replay; taught form only where teaching is allowed."""
+
+    def test_demo_promotion_fail_retry_success_repeat_demo_consistent(self):
+        class DemoPriceFlakyStore(LocalDevStore):
+            def __init__(self, seed):
+                super().__init__(seed)
+                self.price_promote_calls = []
+                self.failures_left = 1
+
+            def promote_memory(self, memory_id, agent_id):
+                record = next(
+                    (r for r in self.records
+                     if r.metadata.get("id") == memory_id), None)
+                if record is not None and record.text.startswith(
+                        "OWNER APPROVED PRICE"):
+                    self.price_promote_calls.append(memory_id)
+                    if self.failures_left:
+                        self.failures_left -= 1
+                        return {"promoted": False, "memory_id": memory_id}
+                return super().promote_memory(memory_id, agent_id)
+
+        store = DemoPriceFlakyStore(load_seed())
+        shop = Shop(store)
+
+        def demo_steps():
+            result = run_demo(store, emit=lambda _line: None, shop=shop)
+            return {step["title"].split(" ", 1)[0]: step["result"]
+                    for step in result["steps"]}
+
+        first = demo_steps()
+        proposal, decision = first["5"], first["6"]
+        self.assertFalse(proposal["approved"])
+        self.assertFalse(proposal["recorded"])
+        # Approved and recorded, but promotion failed: neither a
+        # proposal replay nor the decision step may claim promotion or
+        # execution from the "approved" status word.
+        replay = shop.propose_consequential(
+            "support-agent", "price",
+            "Set washer drain service call at a flat synthetic rate",
+            idempotency_key=DEMO_PRICE_IDEMPOTENCY_KEY)
+        self.assertTrue(replay["idempotent_replay"])
+        for outcome in (replay, decision):
+            self.assertTrue(outcome["approved"], outcome)
+            self.assertTrue(outcome["recorded"], outcome)
+            self.assertFalse(outcome["promoted"], outcome)
+            self.assertFalse(outcome["executed"], outcome)
+            self.assertTrue(outcome["execution_failed"], outcome)
+            self.assertTrue(outcome["retryable"], outcome)
+        self.assertEqual(shop.operations["price"], [])
+
+        retried = shop.owner_retry_promotion(decision["id"],
+                                             caller="owner-agent")
+        self.assertTrue(retried["promoted"])
+        self.assertTrue(retried["executed"])
+        self.assertFalse(retried["retryable"])
+        cached = shop._idempotent_decisions[DEMO_PRICE_IDEMPOTENCY_KEY]
+        self.assertTrue(cached["promoted"])
+        self.assertTrue(cached["executed"])
+        self.assertFalse(cached["execution_failed"])
+        self.assertFalse(cached["retryable"])
+
+        repeat = demo_steps()
+        proposal, decision = repeat["5"], repeat["6"]
+        for outcome in (proposal, decision):
+            self.assertTrue(outcome["idempotent_replay"], outcome)
+            self.assertTrue(outcome["approved"], outcome)
+            self.assertTrue(outcome["recorded"], outcome)
+            self.assertTrue(outcome["promoted"], outcome)
+            self.assertTrue(outcome["executed"], outcome)
+            self.assertFalse(outcome["execution_failed"], outcome)
+            self.assertFalse(outcome["retryable"], outcome)
+        decisions = [r for r in store.records
+                     if r.text.startswith("OWNER APPROVED PRICE")]
+        self.assertEqual(len(decisions), 1, [r.text for r in decisions])
+        self.assertEqual(len(shop.operations["price"]), 1)
+        self.assertEqual(store.price_promote_calls,
+                         [decision["promotion_memory_id"]] * 2)
+        demo_history = [e for e in shop.owner_history
+                        if str(e.get("source", "")).startswith("demo:")]
+        self.assertEqual(len(demo_history), 1, demo_history)
+        self.assertTrue(demo_history[0]["promoted"])
+        self.assertTrue(demo_history[0]["executed"])
+        self.assertFalse(demo_history[0]["retryable"])
+
+    def test_taught_fix_form_only_for_unknown_kinds(self):
+        kinds = ("safety", "price", "booking", "policy", "price_or_booking",
+                 "unknown_issue", "clarification", "unknown_intent")
+        pending = [{
+            "kind": kind, "id": f"item-{kind}", "customer_id": "synthetic",
+            "proposed_by": "support-agent", "message": f"{kind} request",
+            "detail": f"{kind} request", "status": "pending_owner",
+        } for kind in kinds]
+        page = render_page("LOCAL DEV STORE (NOT MEKO)",
+                           pending_owner=pending, owner_history=[])
+        articles = page.split("<article>")[1:]
+        self.assertEqual(len(articles), len(kinds), page)
+        for kind, article in zip(kinds, articles):
+            self.assertIn(f"{kind} item item-{kind}", article)
+            if kind in ("unknown_issue", "clarification", "unknown_intent"):
+                self.assertIn("Owner-taught structured fix", article, kind)
+                self.assertIn('name="taught_issue_key"', article, kind)
+                self.assertIn("Teach and register fix", article, kind)
+            else:
+                self.assertNotIn("Owner-taught structured fix", article, kind)
+                self.assertNotIn('name="taught_', article, kind)
+                self.assertNotIn("Teach and register fix", article, kind)
+        self.assertEqual(page.count('name="taught_issue_key"'), 3)
 
 
 if __name__ == "__main__":

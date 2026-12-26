@@ -2599,6 +2599,40 @@ class Shop:
         self.owner_history.append(entry)
         return entry
 
+    def _update_idempotent_decision(self, item: dict[str, Any],
+                                    outcome: dict[str, Any]) -> None:
+        """Refresh a cached idempotent decision after a retry.
+
+        The original decision identity (action, trace, authority, and
+        readback evidence) is preserved; only the outcome fields that a
+        promotion retry can change are replaced. Without this, a demo
+        replay could report the original promotion failure after the
+        owner history and simulated operation already show success.
+        """
+        key = item.get("idempotency_key")
+        if not key:
+            return
+        cached = self._idempotent_decisions.get(key)
+        if cached is None:
+            self._idempotent_decisions[key] = dict(outcome)
+            return
+        updated = dict(cached)
+        for field in ("approved", "acknowledged", "safety_clearance",
+                      "recorded", "promoted", "activated", "fix_registered",
+                      "activation_failed", "executed", "execution_failed",
+                      "simulated", "retryable", "retry_attempts",
+                      "promotion_memory_id", "promotion"):
+            if field in outcome:
+                updated[field] = outcome[field]
+        for field in ("kind", "detail", "customer_id", "message",
+                      "proposed_by", "source", "status", "id",
+                      "idempotency_key", "decision_action"):
+            if field in item:
+                updated[field] = item[field]
+        if "operations" in outcome:
+            updated["operations"] = outcome["operations"]
+        self._idempotent_decisions[key] = updated
+
     # Owner: consequential changes need explicit approval.
     def propose_consequential(self, proposed_by: str, kind: str, detail: str,
                               idempotency_key: str = "") -> dict[str, Any]:
@@ -2609,12 +2643,39 @@ class Shop:
                 if existing.get("idempotency_key") == idempotency_key:
                     # Stable-key replay: same item, no new pending row,
                     # trace, decision memory, operation, or history.
-                    return {**existing, "approved": existing["status"] == "approved",
+                    # Outcome comes from the recorded decision, never
+                    # inferred from the status word: an approved item
+                    # whose promotion failed is recorded but neither
+                    # promoted nor executed until its retry succeeds.
+                    recorded = self._idempotent_decisions.get(idempotency_key)
+                    if recorded is None:
+                        recorded = next(
+                            (entry for entry in reversed(self.owner_history)
+                             if entry.get("item_id") == existing.get("id")),
+                            None)
+                    if recorded is not None:
+                        replay = {**existing}
+                        for field in ("status", "approved", "acknowledged",
+                                      "safety_clearance", "recorded",
+                                      "promoted", "activated",
+                                      "fix_registered", "activation_failed",
+                                      "executed", "execution_failed",
+                                      "retryable", "retry_attempts",
+                                      "promotion_memory_id", "promotion",
+                                      "trace_id"):
+                            if field in recorded:
+                                replay[field] = recorded[field]
+                        replay.update({
+                            "simulated": True,
+                            "idempotent_replay": True,
+                            "authority": "owner approval required"})
+                        return replay
+                    return {**existing, "approved": False,
                             "acknowledged": False, "safety_clearance": False,
-                            "recorded": existing["status"] != "pending_owner",
-                            "promoted": existing["status"] == "approved",
-                            "executed": existing["status"] == "approved",
-                            "execution_failed": False, "simulated": True,
+                            "recorded": False, "promoted": False,
+                            "activated": False, "fix_registered": False,
+                            "executed": False, "execution_failed": False,
+                            "retryable": False, "simulated": True,
                             "idempotent_replay": True,
                             "authority": "owner approval required"}
         item = self._pending(kind, detail, proposed_by=proposed_by,
@@ -2870,19 +2931,22 @@ class Shop:
         if retry is None or item is None or entry is None:
             raise KeyError(f"no retryable promotion for owner item {item_id}")
         if retry.get("completed"):
-            return {**item, "action": "retry_promotion",
-                    "approved": bool(entry.get("approved")),
-                    "acknowledged": False, "safety_clearance": False,
-                    "recorded": True, "promoted": True,
-                    "activated": bool(entry.get("activated")),
-                    "fix_registered": bool(entry.get("fix_registered")),
-                    "executed": bool(entry.get("executed")),
-                    "execution_failed": False, "retryable": False,
-                    "idempotent_replay": True,
-                    "promotion_memory_id": retry["memory_id"],
-                    "promotion": {"attempted": False, "status": "promoted",
-                                  "memory_id": retry["memory_id"]},
-                    "authority": "owner only; idempotent promotion retry"}
+            result = {**item, "action": "retry_promotion",
+                      "approved": bool(entry.get("approved")),
+                      "acknowledged": False, "safety_clearance": False,
+                      "recorded": True, "promoted": True,
+                      "activated": bool(entry.get("activated")),
+                      "fix_registered": bool(entry.get("fix_registered")),
+                      "executed": bool(entry.get("executed")),
+                      "execution_failed": False, "retryable": False,
+                      "retry_attempts": int(entry.get("retry_attempts") or 0),
+                      "idempotent_replay": True,
+                      "promotion_memory_id": retry["memory_id"],
+                      "promotion": {"attempted": False, "status": "promoted",
+                                    "memory_id": retry["memory_id"]},
+                      "authority": "owner only; idempotent promotion retry"}
+            self._update_idempotent_decision(item, result)
+            return result
         promotion = self._promote(retry["memory_id"])
         promoted = promotion["status"] == "promoted"
         entry["retry_attempts"] = int(entry.get("retry_attempts") or 0) + 1
@@ -2923,21 +2987,25 @@ class Shop:
                                      if taught else "simulated execution recorded")
             if promoted else
             f"promotion retry failed loud: {promotion.get('error')}")
-        return {**item, "action": "retry_promotion",
-                "approved": bool(entry.get("approved")),
-                "acknowledged": False, "safety_clearance": False,
-                "recorded": True, "promoted": promoted,
-                "activated": bool(promoted and taught),
-                "fix_registered": bool(promoted and taught),
-                "activation_failed": bool(taught and not promoted),
-                "executed": executed,
-                "execution_failed": bool(not taught and not promoted),
-                "simulated": not taught,
-                "retryable": not promoted,
-                "retry_attempts": entry["retry_attempts"],
-                "promotion_memory_id": retry["memory_id"],
-                "promotion": promotion, "trace_id": trace.trace_id,
-                "authority": "owner only; idempotent promotion retry"}
+        result = {**item, "action": "retry_promotion",
+                  "approved": bool(entry.get("approved")),
+                  "acknowledged": False, "safety_clearance": False,
+                  "recorded": True, "promoted": promoted,
+                  "activated": bool(promoted and taught),
+                  "fix_registered": bool(promoted and taught),
+                  "activation_failed": bool(taught and not promoted),
+                  "executed": executed,
+                  "execution_failed": bool(not taught and not promoted),
+                  "simulated": not taught,
+                  "retryable": not promoted,
+                  "retry_attempts": entry["retry_attempts"],
+                  "promotion_memory_id": retry["memory_id"],
+                  "promotion": promotion, "trace_id": trace.trace_id,
+                  "authority": "owner only; idempotent promotion retry"}
+        # Keep any stable-key replay in step with the retry outcome,
+        # success or another failure alike.
+        self._update_idempotent_decision(item, result)
+        return result
 
 
 DEMO_SOURCE = "demo:main-street-v1"
@@ -3227,6 +3295,27 @@ def render_page(store_label: str, result: dict[str, Any] | None = None,
         options_html = "".join(
             f'<option value="{esc(value)}">{esc(label)}</option>'
             for value, label in action_options)
+        # The taught-fix fields exist only where teach_and_resolve is a
+        # permitted action. Safety, price, booking, policy, and
+        # price_or_booking items never show a form they cannot use.
+        taught_form_html = ""
+        if kind in ("unknown_issue", "clarification", "unknown_intent"):
+            taught_form_html = (
+                "<details><summary>Owner-taught structured fix "
+                "(teach and register only; acknowledgement never teaches; "
+                "registering a fix does not execute or deliver a repair)</summary>"
+                '<label>Issue key <input name="taught_issue_key" '
+                'placeholder="dishwasher-grinding"></label><br>'
+                '<label>Equipment <input name="taught_equipment" '
+                'placeholder="dishwasher"></label><br>'
+                '<label>Canonical issue <input name="taught_canonical_issue" size="70"></label><br>'
+                '<label>Fix <input name="taught_fix" size="70"></label><br>'
+                '<label>Safety <input name="taught_safety" size="70"></label><br>'
+                '<label>Symptom slug <input name="taught_symptom" '
+                'placeholder="grinding"></label><br>'
+                '<label>Symptom aliases, comma separated '
+                '<input name="taught_aliases" size="70" placeholder="grinding"></label>'
+                "</details>")
         body.append(
             f"<article><h3>{esc(str(item.get('kind', '')))} item {item_id}</h3>"
             f"<p>Customer: {esc(str(item.get('customer_id') or 'none'))}. "
@@ -3238,21 +3327,7 @@ def render_page(store_label: str, result: dict[str, Any] | None = None,
             '<label>Decision <select name="decision">'
             + options_html + '</select></label> '
             '<button type="submit">Submit owner decision</button>'
-            "<details><summary>Owner-taught structured fix "
-            "(teach and register only; acknowledgement never teaches; "
-            "registering a fix does not execute or deliver a repair)</summary>"
-            '<label>Issue key <input name="taught_issue_key" '
-            'placeholder="dishwasher-grinding"></label><br>'
-            '<label>Equipment <input name="taught_equipment" '
-            'placeholder="dishwasher"></label><br>'
-            '<label>Canonical issue <input name="taught_canonical_issue" size="70"></label><br>'
-            '<label>Fix <input name="taught_fix" size="70"></label><br>'
-            '<label>Safety <input name="taught_safety" size="70"></label><br>'
-            '<label>Symptom slug <input name="taught_symptom" '
-            'placeholder="grinding"></label><br>'
-            '<label>Symptom aliases, comma separated '
-            '<input name="taught_aliases" size="70" placeholder="grinding"></label>'
-            "</details></form></article>")
+            + taught_form_html + "</form></article>")
     body.append("</section>")
     history = owner_history or []
     body.append("<section><h2>Owner activity history</h2>"
