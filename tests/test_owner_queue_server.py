@@ -870,3 +870,62 @@ class TaughtConfirmationMekoLikeTest(unittest.TestCase):
         repeat = Shop(store).support_solve("synthetic-customer-b",
                                            self.MSG)
         self.assertFalse(repeat["reused_prior_fix"], repeat)
+
+
+class ParaphraseConditionTest(TaughtConfirmationMekoLikeTest):
+    """Symptom vocabulary is learned from trusted structured
+    confirmation provenance after the hazard gate; hazards win."""
+
+    def test_fresh_shop_paraphrase_reuses_taught_fix(self):
+        store = self.meko_like_store()
+        _result, decided = self.teach(Shop(store))
+        self.assertTrue(decided["activated"])
+        for msg in ("Dishwasher grinding at start, what do I check?",
+                    "dishwasher grinds when the cycle begins, ideas?",
+                    "Grinding from the dishwasher again, same as before?"):
+            fresh = Shop(store)
+            repeat = fresh.support_solve("synthetic-customer-b", msg)
+            self.assertTrue(repeat["reused_prior_fix"], (msg, repeat))
+            self.assertIn("clear trapped glass", repeat["reply"])
+
+    def test_unseen_taught_symptom_vocabulary_learned_from_structure(self):
+        # A symptom word in no catalog and no condition list: only the
+        # taught confirmation's structured symptom groups teach it.
+        taught = dict(self.TAUGHT)
+        taught.update({
+            "issue_key": "dishwasher-zorbling",
+            "canonical_issue": "dishwasher zorbling at start",
+            "symptom_groups": [{"role": "primary", "alternatives": [{
+                "symptom": "zorbling", "polarity": "affirmed",
+                "aliases": ["zorbling", "zorbles"]}]}]})
+        store = self.meko_like_store()
+        shop = Shop(store)
+        result = shop.support_solve(
+            "synthetic-customer-a",
+            "My dishwasher makes a zorbling noise when it starts.")
+        self.assertTrue(result["pending_owner_id"], result)
+        decided = shop.owner_decide(
+            result["pending_owner_id"], "teach_and_resolve",
+            caller="owner-agent", taught_fix=taught)
+        self.assertTrue(decided["activated"], decided)
+        repeat = Shop(store).support_solve(
+            "synthetic-customer-b",
+            "Dishwasher zorbling at start, what do I check?")
+        self.assertTrue(repeat["reused_prior_fix"], repeat)
+        # Polarity and equipment binding still gate reuse.
+        for msg in ("Dishwasher not zorbling anymore, all quiet",
+                    "Washer zorbling at start, what do I check?"):
+            other = Shop(store).support_solve("synthetic-customer-b", msg)
+            self.assertFalse(other["reused_prior_fix"], (msg, other))
+
+    def test_hazard_still_wins_over_condition(self):
+        store = self.meko_like_store()
+        self.teach(Shop(store))
+        for msg in ("dishwasher grinding and smoking",
+                    "dishwasher grinding with sparks from the outlet",
+                    "dishwasher grinding, smell of gas",
+                    "dishwasher doing something weird"):
+            repeat = Shop(store).support_solve(
+                "synthetic-customer-b", msg)
+            self.assertFalse(repeat["reused_prior_fix"], (msg, repeat))
+            self.assertTrue(repeat["pending_owner_id"], (msg, repeat))

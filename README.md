@@ -95,12 +95,21 @@ support searches first, solves once, writes memory
 reuses it (`reused_prior_fix: true`), no intake restart.
 Transcripts: `docs/live-run-transcript.md` and
 `docs/fresh-datapack-transcript.md`. See `LIVE-RUN.md` to reproduce.
-Honest limit found Dec 26, 2026: an owner-taught fix promoted live
-in Meko, but a fresh Shop process did not reuse it on repeat; Meko
-search returned neither the taught record nor promoted metadata.
-The confirmation-record fix below is proven locally and against a
-fake Meko-like store; a live taught-fix fresh-process re-proof is
-still owed and is not claimed here.
+Owner-taught live proof, Dec 26, 2026: the first live taught-fix
+check failed the fresh-process repeat; the taught fix promoted in
+Meko, but a fresh Shop process did not reuse it, and Meko search
+returned neither the taught record nor promoted metadata. The
+confirmation-record fix (`c6847cc`, 121 tests) closed that gap. In
+the live re-proof, the owner taught a unique synthetic dishwasher
+grinding issue; the result was promoted, activated, and
+`fix_registered`, with `executed=false` (registering a fix does not
+execute or deliver a repair). A fresh, separate process against the
+same datapack then received the exact repeat, "My dishwasher makes
+a grinding noise when it starts.", and returned
+`reused_prior_fix: true` with the canonical taught fix. That proves
+live taught-fix continuity across a fresh Shop process for that
+exact repeat wording.
+Paraphrase reuse is handled by mechanism, not a phrase list: after the hazard gate, support searches memory first and learns symptom vocabulary from the trusted confirmation record's structured symptom groups, bound to equipment and polarity, then classifies. "Dishwasher grinding at start, what do I check?" therefore reaches the taught fix in a fresh Shop; hazard evidence still escalates before any search or reuse.
 
 ## Run it
 
@@ -133,7 +142,7 @@ accumulate duplicate scripted pending owner requests; demo requests
 carry a stable demo source tag and deduplication touches only those,
 never interactive customer requests.
 
-121 unit tests pass locally with the command above. No CI workflow is
+128 unit tests pass locally with the command above. No CI workflow is
 currently enabled.
 
 ## Browser voice lane

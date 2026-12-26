@@ -2273,14 +2273,13 @@ class Shop:
 
     def receptionist_repeat_lookup(self, customer_id: str, message: str) -> dict[str, Any]:
         """Cross-agent handoff: receptionist reads a fix support wrote."""
-        safety = classify_safety(message, self._issues_tuple())
-        intent = parse_intent(message, self._issues_tuple())
+        safety, intent, hits = self._classify_with_memory(
+            message, "receptionist-agent")
         if safety.classification == "hazard" or (
                 safety.classification == "unknown" and intent.kind == "support"):
             return self._safety_escalation("receptionist-agent", customer_id, message, safety)
         if intent.kind != "support":
             return self._owner_queue("receptionist-agent", customer_id, message, intent)
-        hits = self._search_with_issue_key(message, "receptionist-agent")
         trusted = [x for x in (self._trusted_fix(h, message) for h in hits) if x]
         if not trusted:
             return {"agent": "receptionist-agent", "handoff": False,
@@ -2356,13 +2355,13 @@ class Shop:
 
     # Receptionist: capture only, never invents price or booking.
     def receptionist_intake(self, customer_id: str, message: str) -> dict[str, Any]:
-        safety = classify_safety(message, self._issues_tuple())
+        safety, intent, hits = self._classify_with_memory(
+            message, "receptionist-agent")
         if safety.classification == "hazard":
             return self._safety_escalation("receptionist-agent", customer_id, message, safety)
         mixed = _equipments(message)
         if len(mixed) > 1:
             return self._clarification("receptionist-agent", customer_id, message, mixed)
-        intent = parse_intent(message, self._issues_tuple())
         if safety.classification == "unknown" and intent.kind == "support":
             return self._safety_escalation("receptionist-agent", customer_id, message, safety)
         route = intent_route(intent)
@@ -2370,7 +2369,7 @@ class Shop:
             handoff = self.receptionist_repeat_lookup(customer_id, message)
             if handoff.get("handoff"):
                 return handoff
-        evidence = [r.text for r in self.store.search(message, "receptionist-agent")[:3]]
+        evidence = [r.text for r in hits[:3]]
         pending_id = None
         if route in ("owner_queue", "policy_gate"):
             if intent.kind == "unknown":
@@ -2537,6 +2536,93 @@ class Shop:
                 "record_type": identity.record_type,
                 "overlap": sorted(matched), "canonical_text": canonical_text}
 
+
+    def _taught_issue_from_record(self, record: Record) -> Issue | None:
+        """Structured symptom vocabulary from trusted memory.
+
+        A fresh Shop learns a taught issue's symptom groups only from
+        a confirmation record whose provenance passes the same trust
+        gates as reuse: promoted, owner-sourced, writer-bound,
+        synthetic, identity-consistent. Record text supplies nothing.
+        """
+        if record.source != "memory":
+            return None
+        meta = record.metadata if isinstance(record.metadata, dict) else {}
+        provenance = self._parse_provenance(
+            meta.get("provenance") or meta.get("metadata"))
+        if provenance is None or not isinstance(
+                provenance.get("taught_issue"), dict):
+            return None
+        try:
+            identity = MemoryIdentity(
+                record_type=(meta.get("record_type")
+                             or provenance.get("record_type")
+                             or "solved_fix"),
+                issue_key=meta.get("issue_key")
+                or provenance.get("issue_key"),
+                source_agent=(meta.get("source_agent")
+                              or provenance.get("source_agent")),
+                synthetic=(meta.get("synthetic")
+                           if "synthetic" in meta
+                           else provenance.get("synthetic")))
+        except ContractError:
+            return None
+        if provenance.get("issue_key") not in (None, identity.issue_key):
+            return None
+        if provenance.get("source_agent") not in (
+                None, identity.source_agent):
+            return None
+        if provenance.get("record_type") not in (
+                None, identity.record_type):
+            return None
+        if provenance.get("synthetic") is not True:
+            return None
+        if identity.record_type == "taught_fix_confirmation":
+            original_id = provenance.get("original_memory_id")
+            if (provenance.get("promoted") is not True
+                    or not isinstance(original_id, str)
+                    or not original_id.strip()
+                    or identity.source_agent != "owner-agent"):
+                return None
+        elif meta.get("promoted") is not True:
+            return None
+        writer = meta.get("agent_id")
+        if writer not in ("support-agent", "owner-agent"):
+            return None
+        if writer != identity.source_agent:
+            return None
+        try:
+            taught = _issue_from_entry(provenance["taught_issue"],
+                                       "memory.taught_issue", "playbook")
+        except ContractError:
+            return None
+        return taught if taught.issue_key == identity.issue_key else None
+
+    def _classify_with_memory(self, message: str, agent_id: str):
+        """Hazard gate first, then search, then classify.
+
+        Symptom vocabulary for classification comes from structured
+        contracts: the catalog plus taught symptom groups extracted
+        from trusted confirmation provenance in retrieved memory.
+        No phrase catalog decides that a paraphrase is support.
+        Returns (safety, intent, hits); hazard returns no hits and
+        no search is made.
+        """
+        safety = classify_safety(message, self._issues_tuple())
+        if safety.classification == "hazard":
+            return safety, parse_intent(message, self._issues_tuple()), []
+        hits = self._search_with_issue_key(message, agent_id)
+        learned = {}
+        for hit in hits:
+            taught = self._taught_issue_from_record(hit)
+            if taught is not None and taught.issue_key not in self.issues:
+                learned[taught.issue_key] = taught
+        if not learned:
+            return safety, parse_intent(message, self._issues_tuple()), hits
+        issues = self._issues_tuple() + tuple(learned.values())
+        return (classify_safety(message, issues),
+                parse_intent(message, issues), hits)
+
     def _reuse_result(self, best: dict[str, Any], customer_id: str, issue: str,
                       proposal: str, authority: str,
                       conversation_provenance: dict[str, Any],
@@ -2562,13 +2648,13 @@ class Shop:
 
     # Support: search before solving, write governed memory.
     def support_solve(self, customer_id: str, issue: str) -> dict[str, Any]:
-        safety = classify_safety(issue, self._issues_tuple())
+        safety, intent, hits = self._classify_with_memory(
+            issue, "support-agent")
         if safety.classification == "hazard":
             return self._safety_escalation("support-agent", customer_id, issue, safety)
         mixed = _equipments(issue)
         if len(mixed) > 1:
             return self._clarification("support-agent", customer_id, issue, mixed)
-        intent = parse_intent(issue, self._issues_tuple())
         if safety.classification == "unknown" and intent.kind == "support":
             return self._safety_escalation("support-agent", customer_id, issue, safety)
         if intent.kind != "support":
@@ -2576,7 +2662,6 @@ class Shop:
                     ("price", "booking", "price_booking", "refund")
                     else "unknown_intent")
             return self._owner_queue("support-agent", customer_id, issue, intent, kind)
-        hits = self._search_with_issue_key(issue, "support-agent")
         trusted = [t for t in (self._trusted_fix(h, issue) for h in hits) if t]
         if trusted:
             best = trusted[0]

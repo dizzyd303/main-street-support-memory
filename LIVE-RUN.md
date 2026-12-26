@@ -31,16 +31,29 @@ Free-tier caution: Meko free allowances may not renew. One live run at a
 time; do not loop the demo. Record the redacted transcript in
 `docs/live-run-transcript.md`.
 
-## Owner-taught fix fresh-process proof (owed)
+## Owner-taught fix fresh-process proof (recorded Dec 26, 2026)
 
-Dec 26, 2026 live check: owner-taught fix promotion returned
-success, but a fresh Shop process repeat did not reuse it; search
-for the taught issue key returned only an older washer record, with
-no promoted metadata. The app now writes a structured confirmation
-record after confirmed promotion (see README). Re-proof, one lean
-live sequence only: teach a unique synthetic issue, confirm
-`promoted=true`, `activated=true`, and a confirmation memory id;
-start a fresh process against the same datapack; submit the repeat
-issue and require `reused_prior_fix: true` before claiming live
-taught-fix continuity. Until that run is recorded, live taught-fix
-continuity is unproven; local and fake Meko-like tests only.
+First live check that day failed: owner-taught fix promotion
+returned success, but a fresh Shop process repeat did not reuse it;
+search for the taught issue key returned only an older washer
+record, with no promoted metadata. The confirmation-record fix
+(`c6847cc`, 121 tests) writes a structured confirmation record
+after confirmed promotion (see README).
+
+Live re-proof after that fix, one lean sequence: the owner taught a
+unique synthetic dishwasher grinding issue and the result was
+promoted, activated, and `fix_registered`, with `executed=false`.
+A fresh, separate process against the same datapack then received
+the exact repeat, "My dishwasher makes a grinding noise when it
+starts.", and returned `reused_prior_fix: true` with the canonical
+taught fix. Live taught-fix continuity across a fresh Shop process
+is proven .
+
+Paraphrase reuse is handled by mechanism, not a phrase list: after the hazard gate, support searches memory first and learns symptom vocabulary from the trusted confirmation record's structured symptom groups, bound to equipment and polarity, then classifies, so "Dishwasher grinding at start, what do I check?" reuses the taught fix in a fresh Shop. Hazard evidence still escalates before any search or reuse.
+
+To reproduce: teach a unique synthetic issue, confirm
+`promoted=true`, `activated=true`, `fix_registered=true`,
+`executed=false`, and a confirmation memory id; start a fresh
+process against the same datapack; submit the repeat issue, exact or paraphrased
+and require `reused_prior_fix: true`. One lean live sequence only;
+do not loop it.
