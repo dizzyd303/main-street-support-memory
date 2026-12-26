@@ -417,7 +417,8 @@ class MemoryIdentity:
     synthetic: bool
 
     def __post_init__(self) -> None:
-        if self.record_type not in ("solved_fix", "prior_fix"):
+        if self.record_type not in ("solved_fix", "prior_fix",
+                                    "taught_fix_confirmation"):
             raise ContractError(f"memory.record_type invalid: {self.record_type!r}")
         _require_str(self.issue_key, "memory.issue_key")
         if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", self.issue_key):
@@ -1201,17 +1202,22 @@ class LocalDevStore:
         memory_id = uuid.uuid4().hex[:12]
         metadata: dict[str, Any] = {"provenance": provenance,
                                     "agent_id": agent_id, "id": memory_id}
-        for key in ("record_type", "issue_key", "source_agent", "synthetic"):
+        for key in ("record_type", "issue_key", "source_agent", "synthetic",
+                    "promoted", "original_memory_id", "confirmation_key"):
             if key in provenance:
                 metadata[key] = provenance[key]
         self.records.append(Record(text, "memory", metadata=metadata))
         return {"stored": True, "store": self.label, "id": memory_id}
 
     def promote_memory(self, memory_id: str, agent_id: str) -> dict[str, Any]:
+        # Deliberately does NOT mutate the stored record's metadata:
+        # live Meko promotion (verified Dec 26, 2026) returns success
+        # without later search results carrying promoted=true, so the
+        # local store behaves the same way. Durable proof of a taught
+        # fix promotion is the separate confirmation record Shop
+        # writes after confirmed promotion, never this mutation.
         for rec in self.records:
             if rec.metadata.get("id") == memory_id:
-                rec.metadata["promoted"] = True
-                rec.metadata["promoted_by"] = agent_id
                 return {"promoted": True, "memory_id": memory_id, "store": self.label}
         raise ContextStoreError(f"Local memory {memory_id} not found for promotion (NOT MEKO)")
 
@@ -2093,6 +2099,109 @@ class Shop:
             promotion["error"] = "promote_memory did not confirm promotion"
         return promotion
 
+    @staticmethod
+    def _taught_issue_dict(issue: Issue) -> dict[str, Any]:
+        return {k: v for k, v in
+                json.loads(json.dumps(asdict(issue))).items()
+                if k != "source_agent"}
+
+    def _find_taught_confirmation(
+            self, issue_key: str,
+            original_memory_id: str) -> dict[str, Any] | None:
+        """Existing confirmation for this original record, if retrievable.
+
+        Used before a confirmation retry writes, so an ambiguous first
+        write (stored server-side, response lost) is adopted instead
+        of duplicated. Matching is by structured provenance only.
+        """
+        search_issue_key = getattr(self.store, "search_issue_key", None)
+        if callable(search_issue_key):
+            hits = search_issue_key(issue_key, "owner-agent")
+        else:
+            hits = self.store.search(
+                f"SOLVED FIX [{issue_key}] {issue_key}", "owner-agent")
+        for hit in hits:
+            if hit.source != "memory":
+                continue
+            meta = hit.metadata if isinstance(hit.metadata, dict) else {}
+            provenance = self._parse_provenance(
+                meta.get("provenance") or meta.get("metadata"))
+            if not isinstance(provenance, dict):
+                continue
+            if (provenance.get("record_type") == "taught_fix_confirmation"
+                    and provenance.get("issue_key") == issue_key
+                    and provenance.get("original_memory_id")
+                    == original_memory_id
+                    and provenance.get("promoted") is True
+                    and provenance.get("source_agent") == "owner-agent"
+                    and provenance.get("synthetic") is True):
+                memory_id = meta.get("id") or meta.get("memory_id")
+                return {"attempted": True, "status": "confirmed",
+                        "memory_id": memory_id if isinstance(
+                            memory_id, str) and memory_id.strip() else None,
+                        "adopted_existing": True,
+                        "original_memory_id": original_memory_id}
+        return None
+
+    def _write_taught_confirmation(
+            self, item_id: str, issue: Issue, original_memory_id: str,
+            check_existing: bool = False) -> dict[str, Any]:
+        """Durable proof that a taught fix promotion was confirmed.
+
+        Written only after promote_memory confirms success. Live Meko
+        search does not return the original taught record with
+        promoted metadata (Dec 26, 2026 fresh-Shop failure), so this
+        record carries promoted=true, the full taught Issue, and the
+        original memory id in structured provenance, plus canonical
+        issue and symptom aliases in its text so a fresh Shop's
+        contextual search can retrieve it. Any failure is returned
+        loud as confirmation_failed; the caller must not activate.
+        """
+        confirmation_key = (f"taught-confirmation:{issue.issue_key}:"
+                            f"{original_memory_id}")
+        base: dict[str, Any] = {
+            "attempted": True, "confirmation_key": confirmation_key,
+            "original_memory_id": original_memory_id,
+            "adopted_existing": False}
+        try:
+            if check_existing:
+                existing = self._find_taught_confirmation(
+                    issue.issue_key, original_memory_id)
+                if existing is not None:
+                    return {**base, **existing}
+            aliases: list[str] = []
+            for group in issue.symptom_groups:
+                for alternative in group.alternatives:
+                    for alias in (alternative.symptom,
+                                  *alternative.aliases):
+                        if alias not in aliases:
+                            aliases.append(alias)
+            text = (f"SOLVED FIX [{issue.issue_key}]: "
+                    f"{issue.canonical_issue} -> {issue.fix} "
+                    f"Safety: {issue.safety} "
+                    f"Taught fix confirmation: owner-taught "
+                    f"{issue.equipment} fix, promotion confirmed. "
+                    f"Canonical issue: {issue.canonical_issue}. "
+                    f"Symptoms: {', '.join(aliases)}. "
+                    f"Issue key: {issue.issue_key}.")
+            provenance = {
+                "synthetic": True, "source_agent": "owner-agent",
+                "issue_key": issue.issue_key,
+                "record_type": "taught_fix_confirmation",
+                "taught_by": "owner-agent", "item_id": item_id,
+                "promoted": True,
+                "original_memory_id": original_memory_id,
+                "confirmation_key": confirmation_key,
+                "taught_issue": self._taught_issue_dict(issue)}
+            memory_id = self._validate_memory_result(
+                self.store.add_memory(text, "owner-agent", provenance),
+                "memory_add")
+        except Exception as exc:
+            return {**base, "status": "confirmation_failed",
+                    "memory_id": None,
+                    "error": f"{type(exc).__name__}: {exc}"}
+        return {**base, "status": "confirmed", "memory_id": memory_id}
+
     def _owner_queue(self, agent: str, customer_id: str, message: str,
                      intent: Intent, kind: str = "unknown_intent") -> dict[str, Any]:
         item = self._pending(kind, message, customer_id, message, agent)
@@ -2373,13 +2482,31 @@ class Shop:
             return None
         if provenance.get("source_agent") not in (None, identity.source_agent):
             return None
+        if provenance.get("record_type") not in (None, identity.record_type):
+            return None
         if provenance.get("synthetic") is not True:
             return None
         entry = self._canonical_entry(identity.issue_key)
         if entry is None and isinstance(provenance.get("taught_issue"), dict):
             # A taught fix whose promotion was not confirmed stays
-            # inactive: its stored record alone cannot reconstruct it.
-            if meta.get("promoted") is not True:
+            # inactive: its original stored record alone cannot
+            # reconstruct it. Live Meko promotion does not make later
+            # search results carry promoted=true (verified Dec 26,
+            # 2026: teach promoted, fresh Shop repeat did not reuse),
+            # so durable proof is the confirmation record Shop writes
+            # only after confirmed promotion. A confirmation must
+            # carry promoted=true in its own structured provenance,
+            # reference the original memory id, and be owner-sourced;
+            # a promoted flag claimed in provenance of any other
+            # record type proves nothing.
+            if identity.record_type == "taught_fix_confirmation":
+                original_id = provenance.get("original_memory_id")
+                if (provenance.get("promoted") is not True
+                        or not isinstance(original_id, str)
+                        or not original_id.strip()
+                        or identity.source_agent != "owner-agent"):
+                    return None
+            elif meta.get("promoted") is not True:
                 return None
             try:
                 taught = _issue_from_entry(provenance["taught_issue"],
@@ -2572,7 +2699,9 @@ class Shop:
     def _record_owner_history(self, item: dict[str, Any], action: str,
                               outcome: dict[str, Any]) -> dict[str, Any]:
         retryable = bool(outcome.get("execution_failed")
-                         or item.get("status") == "promotion_failed")
+                         or outcome.get("activation_failed")
+                         or item.get("status") in (
+                             "promotion_failed", "confirmation_failed"))
         entry = {"item_id": item["id"], "kind": item["kind"],
                  "customer_id": item.get("customer_id") or "",
                  "source": item.get("source", "interactive"),
@@ -2593,7 +2722,12 @@ class Shop:
                      or (outcome.get("promotion") or {}).get("memory_id")
                      if isinstance(outcome.get("promotion"), dict) else None),
                  "promotion_error": (outcome.get("promotion") or {}).get("error")
-                 if isinstance(outcome.get("promotion"), dict) else None}
+                 if isinstance(outcome.get("promotion"), dict) else None,
+                 "confirmation_memory_id": outcome.get(
+                     "confirmation_memory_id"),
+                 "confirmation_error": (
+                     outcome.get("confirmation") or {}).get("error")
+                 if isinstance(outcome.get("confirmation"), dict) else None}
         item["decision_action"] = action
         item["retryable"] = retryable
         self.owner_history.append(entry)
@@ -2621,7 +2755,8 @@ class Shop:
                       "recorded", "promoted", "activated", "fix_registered",
                       "activation_failed", "executed", "execution_failed",
                       "simulated", "retryable", "retry_attempts",
-                      "promotion_memory_id", "promotion"):
+                      "promotion_memory_id", "promotion",
+                      "confirmation_memory_id", "confirmation"):
             if field in outcome:
                 updated[field] = outcome[field]
         for field in ("kind", "detail", "customer_id", "message",
@@ -2752,30 +2887,47 @@ class Shop:
                               "issue_key": issue.issue_key,
                               "record_type": "solved_fix",
                               "taught_by": "owner-agent", "item_id": item_id,
-                              "taught_issue": {k: v for k, v in json.loads(json.dumps(asdict(issue))).items() if k != "source_agent"}}
+                              "taught_issue": self._taught_issue_dict(issue)}
                 memory_id = self._validate_memory_result(
                     self.store.add_memory(canonical_text, "owner-agent", provenance),
                     "memory_add")
                 promotion = self._promote(memory_id)
                 promoted = promotion["status"] == "promoted"
+                # Activation needs confirmed promotion AND the durable
+                # confirmation record a fresh Shop can retrieve and
+                # reconstruct from. Promotion success alone proved
+                # insufficient live (Dec 26, 2026). Confirmation
+                # failure is an activation failure, retryable, never
+                # a silent claim of registration.
+                confirmation: dict[str, Any] = {
+                    "attempted": False, "status": "not_attempted",
+                    "memory_id": None, "original_memory_id": memory_id}
                 if promoted:
-                    # Activation is conditional on confirmed promotion.
+                    confirmation = self._write_taught_confirmation(
+                        item_id, issue, memory_id)
+                confirmed = confirmation["status"] == "confirmed"
+                activated = bool(promoted and confirmed)
+                if activated:
                     self.issues[issue.issue_key] = issue
                 else:
                     self._promotion_retries[item_id] = {
                         "memory_id": memory_id, "action": contract.action,
-                        "kind": kind, "issue": issue, "completed": False}
+                        "kind": kind, "issue": issue, "completed": False,
+                        "promotion_confirmed": promoted,
+                        "confirmation_memory_id": None}
                 # Teaching registers/activates a fix for future reuse.
                 # It does not perform or deliver a repair, so the
                 # customer issue is not "resolved" and executed stays
                 # false either way.
-                item["status"] = ("fix_registered" if promoted
+                item["status"] = ("fix_registered" if activated else
+                                  "confirmation_failed" if promoted
                                   else "promotion_failed")
                 trace = self._trace(
                     "owner-agent", f"owner-taught structured fix {issue.issue_key}",
                     [canonical_text], "owner only; structured fix, raw text not promoted",
                     "store canonical taught fix",
-                    "fix registered and activated; repair not executed or delivered" if promoted
+                    "fix registered and activated; repair not executed or delivered" if activated
+                    else f"taught fix inactive; confirmation failed loud: {confirmation.get('error')}" if promoted
                     else f"taught fix inactive; promotion failed loud: {promotion.get('error')}")
                 self.store.add_conversation(
                     "owner-agent", f"Teach fix for {kind} item {item_id}",
@@ -2783,19 +2935,23 @@ class Shop:
                     "registered for reuse, repair not executed or delivered.",
                     {"synthetic": True, "item_id": item_id,
                      "issue_key": issue.issue_key,
-                     "promotion": promotion["status"]},
+                     "promotion": promotion["status"],
+                     "confirmation": confirmation["status"]},
                     reasoning="Owner supplied a validated Issue contract; canonical "
                               "catalog text stored, raw customer text not promoted.",
                     plan=["validate taught Issue", "store canonical fix",
-                          "promote structured memory"])
+                          "promote structured memory",
+                          "write confirmation record after confirmed promotion"])
                 result = {**item, "action": contract.action,
                         "approved": False, "acknowledged": False,
                         "safety_clearance": False, "recorded": True,
                         "promoted": promoted,
-                        "activated": promoted, "fix_registered": promoted,
-                        "activation_failed": not promoted,
+                        "activated": activated, "fix_registered": activated,
+                        "activation_failed": not activated,
                         "executed": False, "execution_failed": False,
                         "promotion_memory_id": memory_id,
+                        "confirmation_memory_id": confirmation.get("memory_id"),
+                        "confirmation": confirmation,
                         "simulated": False, "trace_id": trace.trace_id,
                         "promotion": promotion,
                         "readback_evidence": [canonical_text],
@@ -2912,14 +3068,18 @@ class Shop:
         raise KeyError(f"no pending owner item {item_id}")
 
     def owner_retry_promotion(self, item_id: str, caller: str) -> dict[str, Any]:
-        """Retry a failed promotion idempotently.
+        """Retry a failed promotion/confirmation idempotently.
 
         Promotes the ORIGINAL memory record by its stored memory id;
-        no new memory is written. Success activates a taught fix
-        (executed stays false: no repair performed/delivered) or
-        records the simulated consequential operation exactly once.
-        A retry after success replays the recorded outcome without
-        calling promote again. History updates in place.
+        the original record is never rewritten. A taught fix then
+        needs its confirmation record: written at most once, and a
+        confirmation retry first adopts an existing confirmation for
+        the original id instead of duplicating it. Once promotion is
+        confirmed, later retries do not promote again; they only
+        complete the confirmation. Success activates a taught fix
+        (executed stays false) or records the simulated consequential
+        operation exactly once. Retry after success replays the
+        recorded outcome. History updates in place.
         """
         if caller != "owner-agent":
             raise PermissionError(
@@ -2930,6 +3090,7 @@ class Shop:
                       if e.get("item_id") == item_id), None)
         if retry is None or item is None or entry is None:
             raise KeyError(f"no retryable promotion for owner item {item_id}")
+        taught = retry["action"] == "teach_and_resolve"
         if retry.get("completed"):
             result = {**item, "action": "retry_promotion",
                       "approved": bool(entry.get("approved")),
@@ -2937,26 +3098,56 @@ class Shop:
                       "recorded": True, "promoted": True,
                       "activated": bool(entry.get("activated")),
                       "fix_registered": bool(entry.get("fix_registered")),
+                      "activation_failed": False,
                       "executed": bool(entry.get("executed")),
                       "execution_failed": False, "retryable": False,
                       "retry_attempts": int(entry.get("retry_attempts") or 0),
                       "idempotent_replay": True,
                       "promotion_memory_id": retry["memory_id"],
+                      "confirmation_memory_id": retry.get(
+                          "confirmation_memory_id"),
+                      "confirmation": {"attempted": False,
+                                       "status": "confirmed" if taught
+                                       else "not_attempted",
+                                       "memory_id": retry.get(
+                                           "confirmation_memory_id"),
+                                       "original_memory_id":
+                                           retry["memory_id"]},
                       "promotion": {"attempted": False, "status": "promoted",
                                     "memory_id": retry["memory_id"]},
                       "authority": "owner only; idempotent promotion retry"}
             self._update_idempotent_decision(item, result)
             return result
-        promotion = self._promote(retry["memory_id"])
-        promoted = promotion["status"] == "promoted"
         entry["retry_attempts"] = int(entry.get("retry_attempts") or 0) + 1
         entry["promotion_memory_id"] = retry["memory_id"]
-        taught = retry["action"] == "teach_and_resolve"
+        if retry.get("promotion_confirmed"):
+            # Promotion already confirmed on an earlier attempt; only
+            # the confirmation is outstanding. Do not promote again.
+            promotion = {"attempted": False, "status": "promoted",
+                         "memory_id": retry["memory_id"]}
+            promoted = True
+            confirmation = self._write_taught_confirmation(
+                item_id, retry["issue"], retry["memory_id"],
+                check_existing=True)
+        else:
+            promotion = self._promote(retry["memory_id"])
+            promoted = promotion["status"] == "promoted"
+            confirmation = {"attempted": False, "status": "not_attempted",
+                            "memory_id": None,
+                            "original_memory_id": retry["memory_id"]}
+            if promoted and taught:
+                retry["promotion_confirmed"] = True
+                confirmation = self._write_taught_confirmation(
+                    item_id, retry["issue"], retry["memory_id"])
+        confirmed = confirmation["status"] == "confirmed"
+        activated = bool(taught and promoted and confirmed)
         executed = False
-        if promoted:
+        if promoted and (not taught or confirmed):
             retry["completed"] = True
             if taught:
                 issue = retry["issue"]
+                retry["confirmation_memory_id"] = confirmation.get(
+                    "memory_id")
                 self.issues[issue.issue_key] = issue
                 item["status"] = "fix_registered"
             else:
@@ -2971,35 +3162,61 @@ class Shop:
             entry.update({"status": item["status"], "promoted": True,
                           "executed": executed, "execution_failed": False,
                           "activated": taught, "fix_registered": taught,
-                          "retryable": False, "promotion_error": None})
+                          "retryable": False, "promotion_error": None,
+                          "confirmation_memory_id": confirmation.get(
+                              "memory_id"),
+                          "confirmation_error": None})
             item["retryable"] = False
+        elif promoted and taught:
+            # Promotion confirmed, confirmation failed: still inactive
+            # and retryable, with the failure visible, never claimed
+            # as registered.
+            item["status"] = "confirmation_failed"
+            entry.update({"status": item["status"], "promoted": True,
+                          "executed": False, "execution_failed": False,
+                          "activated": False, "fix_registered": False,
+                          "retryable": True, "promotion_error": None,
+                          "confirmation_memory_id": None,
+                          "confirmation_error": confirmation.get("error")})
+            item["retryable"] = True
         else:
-            entry.update({"promoted": False, "retryable": True,
+            item["status"] = "promotion_failed"
+            entry.update({"status": item["status"], "promoted": False,
+                          "retryable": True,
                           "promotion_error": promotion.get("error")})
             if not taught:
                 entry["execution_failed"] = True
             item["retryable"] = True
+        outcome = (
+            "promoted and confirmed on retry; fix registered and "
+            "activated, repair not executed" if activated else
+            "promoted on retry; simulated execution recorded"
+            if executed else
+            f"confirmation retry failed loud: {confirmation.get('error')}"
+            if promoted and taught else
+            f"promotion retry failed loud: {promotion.get('error')}")
         trace = self._trace(
             "owner-agent", f"promotion retry item {item_id}",
-            [retry["memory_id"]], "owner only; original memory id, no duplicate write",
-            "retry promotion",
-            "promoted on retry; " + ("fix registered and activated, repair not executed"
-                                     if taught else "simulated execution recorded")
-            if promoted else
-            f"promotion retry failed loud: {promotion.get('error')}")
+            [retry["memory_id"]],
+            "owner only; original memory id, at most one confirmation",
+            "retry promotion", outcome)
+        retryable = bool(taught and not activated) or bool(
+            not taught and not promoted)
         result = {**item, "action": "retry_promotion",
                   "approved": bool(entry.get("approved")),
                   "acknowledged": False, "safety_clearance": False,
                   "recorded": True, "promoted": promoted,
-                  "activated": bool(promoted and taught),
-                  "fix_registered": bool(promoted and taught),
-                  "activation_failed": bool(taught and not promoted),
+                  "activated": activated,
+                  "fix_registered": activated,
+                  "activation_failed": bool(taught and not activated),
                   "executed": executed,
                   "execution_failed": bool(not taught and not promoted),
                   "simulated": not taught,
-                  "retryable": not promoted,
+                  "retryable": retryable,
                   "retry_attempts": entry["retry_attempts"],
                   "promotion_memory_id": retry["memory_id"],
+                  "confirmation_memory_id": confirmation.get("memory_id"),
+                  "confirmation": confirmation,
                   "promotion": promotion, "trace_id": trace.trace_id,
                   "authority": "owner only; idempotent promotion retry"}
         # Keep any stable-key replay in step with the retry outcome,

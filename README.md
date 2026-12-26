@@ -27,10 +27,12 @@ Three agents share one governed Meko context:
   the pending owner queue survive across browser requests. The Owner
   queue section lists pending items with only the actions permitted
   for each item kind, plus an Owner activity history section where
-  decided items and retryable promotion failures stay visible instead
-  of disappearing; a retryable failure has a Retry promotion action
-  that promotes the original memory record by its stored memory id,
-  with no duplicate memory write, and updates history in place. CSRF and same-origin checked, localhost only.
+  decided items and retryable promotion/confirmation failures stay
+  visible instead of disappearing; a retryable failure has a Retry
+  promotion action that promotes the original memory record by its
+  stored memory id (the original is never rewritten; a taught fix
+  then writes at most one confirmation record, see below) and
+  updates history in place. CSRF and same-origin checked, localhost only.
 - Approval is not execution. Owner results distinguish `approved`,
   `recorded`, `promoted`, `executed`, `execution_failed`, and
   `simulated`, plus `activated`/`fix_registered` for taught fixes:
@@ -93,6 +95,12 @@ support searches first, solves once, writes memory
 reuses it (`reused_prior_fix: true`), no intake restart.
 Transcripts: `docs/live-run-transcript.md` and
 `docs/fresh-datapack-transcript.md`. See `LIVE-RUN.md` to reproduce.
+Honest limit found Dec 26, 2026: an owner-taught fix promoted live
+in Meko, but a fresh Shop process did not reuse it on repeat; Meko
+search returned neither the taught record nor promoted metadata.
+The confirmation-record fix below is proven locally and against a
+fake Meko-like store; a live taught-fix fresh-process re-proof is
+still owed and is not claimed here.
 
 ## Run it
 
@@ -125,7 +133,7 @@ accumulate duplicate scripted pending owner requests; demo requests
 carry a stable demo source tag and deduplication touches only those,
 never interactive customer requests.
 
-117 unit tests pass locally with the command above. No CI workflow is
+121 unit tests pass locally with the command above. No CI workflow is
 currently enabled.
 
 ## Browser voice lane
@@ -227,12 +235,26 @@ Contract layer first, regex at the edge only:
   taught fix (`taught_fix` Issue contract); only canonical catalog text
   is stored and promoted, and a repeat message reuses it. Structured
   consequential decisions store a canonical decision summary, not the
-  raw ask. A taught fix activates only after confirmed promotion; on
-  promotion failure it stays inactive with `executed=false`,
-  `activated=false`, and `retryable=true` until a promotion retry
-  against the original memory id succeeds. Promotion is marked promoted only on a confirmed success
-  result; false or malformed promotion results fail loud as
-  `promotion_failed`.
+  raw ask. A taught fix activates only after confirmed promotion
+  AND a durable confirmation record: because live Meko search does
+  not return promoted metadata on the original taught record, Shop
+  writes a structured `taught_fix_confirmation` record after
+  confirmed promotion carrying `promoted=true`, the full taught
+  Issue, and the original memory id in provenance, with canonical
+  issue and symptom aliases in its text for retrieval. A fresh Shop
+  reconstructs the taught catalog entry from that confirmation
+  only; the original record alone, or a confirmation without
+  promoted proof and an original-id reference, cannot activate it.
+  On promotion failure the fix stays inactive (`promotion_failed`);
+  on confirmation-write failure it also stays inactive
+  (`confirmation_failed`, `promoted=true`, `activated=false`,
+  `retryable=true`) until retry completes the confirmation. Retry
+  promotes the original memory id, never rewrites it, writes at
+  most one confirmation (adopting an existing one after an
+  ambiguous write), and does not promote again once promotion is
+  confirmed. Promotion is marked promoted only on a confirmed
+  success result; false or malformed promotion results fail loud
+  as `promotion_failed`.
 - `seed.json` is strict schema version 2, validated at startup with exact
   keys and real types: no silent defaults, no coercion, numeric symptom
   phrases fail by field name. Meko responses are checked against typed

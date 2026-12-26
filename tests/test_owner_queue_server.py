@@ -6,7 +6,8 @@ import unittest
 import urllib.parse
 
 from main_street import (DEMO_PRICE_IDEMPOTENCY_KEY, LocalDevStore, MekoStore,
-                         Shop, load_seed, make_server, render_page, run_demo)
+                         Record, Shop, load_seed, make_server, render_page,
+                         run_demo)
 
 
 class ServerCase(unittest.TestCase):
@@ -314,10 +315,18 @@ class FourthAuditRetryTest(unittest.TestCase):
         self.assertFalse(retried["executed"])
         self.assertFalse(retried["retryable"])
         self.assertEqual(retried["status"], "fix_registered")
-        # Original memory id promoted, no duplicate memory write.
+        # Original memory id promoted, original record not rewritten;
+        # exactly one confirmation record is written after promotion.
         self.assertEqual(store.promote_calls,
                          [decided["promotion_memory_id"]] * 2)
-        self.assertEqual(store.memory_writes, writes_before)
+        self.assertEqual(store.memory_writes, writes_before + 1)
+        confirmations = [r for r in store.records
+                         if r.metadata.get("record_type")
+                         == "taught_fix_confirmation"]
+        self.assertEqual(len(confirmations), 1)
+        self.assertEqual(
+            confirmations[0].metadata["original_memory_id"],
+            decided["promotion_memory_id"])
         self.assertIn("dishwasher-grinding", shop.issues)
         entry = shop.owner_history[-1]
         self.assertFalse(entry["retryable"])
@@ -683,3 +692,181 @@ class ThirdAuditOwnerActionTest(ServerCase):
         self.assertIn("retryable failure", page)
         self.assertIn("promotion_failed", page)
         self.assertIn("Promotion error:", page)
+
+
+class TaughtConfirmationMekoLikeTest(unittest.TestCase):
+    """Live Dec 26, 2026 failure shape: promotion succeeds, search
+    never returns the original taught record or promoted metadata.
+    Fresh-Shop continuity must come from the confirmation record."""
+
+    TAUGHT = {
+        "issue_key": "dishwasher-grinding", "equipment": "dishwasher",
+        "canonical_issue": "dishwasher grinding noise at start",
+        "fix": "Power off and clear trapped glass from the sump.",
+        "safety": "Disconnect power before opening the sump.",
+        "required_symptom_groups": 1,
+        "symptom_groups": [{"role": "primary", "alternatives": [{
+            "symptom": "grinding", "polarity": "affirmed",
+            "aliases": ["grinding", "grinds"]}]}]}
+    MSG = "My dishwasher makes a grinding noise when it starts."
+
+    def meko_like_store(self, confirmation_failures=0,
+                        ambiguous_confirmation=False):
+        class MekoLikeStore(LocalDevStore):
+            def __init__(self, seed):
+                super().__init__(seed)
+                self.promote_calls = []
+                self.confirmation_failures = confirmation_failures
+                self.ambiguous = ambiguous_confirmation
+
+            def promote_memory(self, memory_id, agent_id):
+                # Like live Meko: success, no metadata mutation.
+                self.promote_calls.append(memory_id)
+                return {"promoted": True, "memory_id": memory_id}
+
+            def add_memory(self, text, agent_id, provenance):
+                if provenance.get("record_type") == \
+                        "taught_fix_confirmation" and \
+                        self.confirmation_failures:
+                    self.confirmation_failures -= 1
+                    if self.ambiguous:
+                        super().add_memory(text, agent_id, provenance)
+                    raise RuntimeError("confirmation write lost")
+                return super().add_memory(text, agent_id, provenance)
+
+            def _confirmation_hits(self, issue_key=None):
+                hits = []
+                for rec in self.records:
+                    prov = rec.metadata.get("provenance") or {}
+                    if prov.get("record_type") != \
+                            "taught_fix_confirmation":
+                        continue
+                    if issue_key and prov.get("issue_key") != issue_key:
+                        continue
+                    # Meko-shaped: provenance as JSON string under
+                    # metadata, no top-level promoted flag, original
+                    # taught record never returned.
+                    hits.append(Record(
+                        rec.text, "memory", 1.0,
+                        {"agent_id": "owner-agent",
+                         "id": rec.metadata.get("id"),
+                         "metadata": json.dumps(prov)}))
+                return hits
+
+            def search(self, query, agent_id, limit=10):
+                return self._confirmation_hits()[:limit]
+
+            def search_issue_key(self, issue_key, agent_id):
+                return self._confirmation_hits(issue_key)
+
+        return MekoLikeStore(load_seed())
+
+    def teach(self, shop):
+        result = shop.support_solve("synthetic-customer-a", self.MSG)
+        self.assertTrue(result["pending_owner_id"], result)
+        return result, shop.owner_decide(
+            result["pending_owner_id"], "teach_and_resolve",
+            caller="owner-agent", taught_fix=dict(self.TAUGHT))
+
+    def test_fresh_shop_reconstructs_from_confirmation_only(self):
+        store = self.meko_like_store()
+        shop = Shop(store)
+        _result, decided = self.teach(shop)
+        self.assertTrue(decided["promoted"])
+        self.assertTrue(decided["activated"])
+        self.assertEqual(decided["confirmation"]["status"], "confirmed")
+        originals = [r for r in store.records
+                     if r.metadata.get("record_type") == "solved_fix"
+                     and r.metadata.get("issue_key")
+                     == "dishwasher-grinding"]
+        self.assertEqual(len(originals), 1)
+        self.assertNotIn("promoted", originals[0].metadata)
+        confirmations = [r for r in store.records
+                         if r.metadata.get("record_type")
+                         == "taught_fix_confirmation"]
+        self.assertEqual(len(confirmations), 1)
+        prov = confirmations[0].metadata["provenance"]
+        self.assertIs(prov["promoted"], True)
+        self.assertEqual(prov["original_memory_id"],
+                         decided["promotion_memory_id"])
+        self.assertEqual(prov["taught_issue"]["fix"], self.TAUGHT["fix"])
+        self.assertIn("dishwasher grinding noise at start",
+                      confirmations[0].text)
+        self.assertIn("grinds", confirmations[0].text)
+        fresh = Shop(store)
+        self.assertNotIn("dishwasher-grinding", fresh.issues)
+        repeat = fresh.support_solve("synthetic-customer-b", self.MSG)
+        self.assertTrue(repeat["reused_prior_fix"], repeat)
+        self.assertIn("clear trapped glass", repeat["reply"])
+
+    def test_confirmation_failure_inactive_retryable_then_recovers(self):
+        store = self.meko_like_store(confirmation_failures=1)
+        shop = Shop(store)
+        result, decided = self.teach(shop)
+        self.assertTrue(decided["promoted"])
+        self.assertFalse(decided["activated"])
+        self.assertFalse(decided["fix_registered"])
+        self.assertTrue(decided["activation_failed"])
+        self.assertTrue(decided["retryable"])
+        self.assertEqual(decided["status"], "confirmation_failed")
+        self.assertEqual(decided["confirmation"]["status"],
+                         "confirmation_failed")
+        self.assertNotIn("dishwasher-grinding", shop.issues)
+        entry = shop.owner_history[-1]
+        self.assertTrue(entry["retryable"])
+        self.assertTrue(entry["confirmation_error"])
+        repeat = Shop(store).support_solve("synthetic-customer-b",
+                                           self.MSG)
+        self.assertFalse(repeat["reused_prior_fix"], repeat)
+        retried = shop.owner_retry_promotion(
+            result["pending_owner_id"], caller="owner-agent")
+        self.assertTrue(retried["activated"], retried)
+        self.assertFalse(retried["retryable"])
+        # Promotion was already confirmed: retry does not promote
+        # again, and writes exactly one confirmation.
+        self.assertEqual(len(store.promote_calls), 1)
+        confirmations = [r for r in store.records
+                         if r.metadata.get("record_type")
+                         == "taught_fix_confirmation"]
+        self.assertEqual(len(confirmations), 1)
+        again = shop.owner_retry_promotion(
+            result["pending_owner_id"], caller="owner-agent")
+        self.assertTrue(again["idempotent_replay"])
+        self.assertEqual(len([r for r in store.records
+                              if r.metadata.get("record_type")
+                              == "taught_fix_confirmation"]), 1)
+        fresh_repeat = Shop(store).support_solve(
+            "synthetic-customer-b", self.MSG)
+        self.assertTrue(fresh_repeat["reused_prior_fix"], fresh_repeat)
+
+    def test_ambiguous_confirmation_write_adopted_not_duplicated(self):
+        store = self.meko_like_store(confirmation_failures=1,
+                                     ambiguous_confirmation=True)
+        shop = Shop(store)
+        result, decided = self.teach(shop)
+        self.assertEqual(decided["status"], "confirmation_failed")
+        retried = shop.owner_retry_promotion(
+            result["pending_owner_id"], caller="owner-agent")
+        self.assertTrue(retried["activated"], retried)
+        self.assertTrue(retried["confirmation"]["adopted_existing"])
+        self.assertEqual(len([r for r in store.records
+                              if r.metadata.get("record_type")
+                              == "taught_fix_confirmation"]), 1)
+
+    def test_forged_confirmation_without_promoted_proof_refused(self):
+        store = self.meko_like_store()
+        prov = {"synthetic": True, "source_agent": "owner-agent",
+                "issue_key": "dishwasher-grinding",
+                "record_type": "taught_fix_confirmation",
+                "promoted": False, "original_memory_id": "forged-1",
+                "taught_issue": dict(self.TAUGHT)}
+        store.records.append(Record(
+            "SOLVED FIX [dishwasher-grinding]: dishwasher grinding "
+            "noise at start", "memory",
+            metadata={"agent_id": "owner-agent", "id": "forged-2",
+                      "provenance": prov,
+                      "record_type": "taught_fix_confirmation",
+                      "issue_key": "dishwasher-grinding"}))
+        repeat = Shop(store).support_solve("synthetic-customer-b",
+                                           self.MSG)
+        self.assertFalse(repeat["reused_prior_fix"], repeat)

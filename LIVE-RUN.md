@@ -30,3 +30,17 @@ error, never a silent local fallback.
 Free-tier caution: Meko free allowances may not renew. One live run at a
 time; do not loop the demo. Record the redacted transcript in
 `docs/live-run-transcript.md`.
+
+## Owner-taught fix fresh-process proof (owed)
+
+Dec 26, 2026 live check: owner-taught fix promotion returned
+success, but a fresh Shop process repeat did not reuse it; search
+for the taught issue key returned only an older washer record, with
+no promoted metadata. The app now writes a structured confirmation
+record after confirmed promotion (see README). Re-proof, one lean
+live sequence only: teach a unique synthetic issue, confirm
+`promoted=true`, `activated=true`, and a confirmation memory id;
+start a fresh process against the same datapack; submit the repeat
+issue and require `reused_prior_fix: true` before claiming live
+taught-fix continuity. Until that run is recorded, live taught-fix
+continuity is unproven; local and fake Meko-like tests only.
