@@ -536,8 +536,11 @@ class FifthAuditReplayAndFormTest(unittest.TestCase):
                            pending_owner=pending, owner_history=[])
         articles = page.split("<article>")[1:]
         self.assertEqual(len(articles), len(kinds), page)
-        for kind, article in zip(kinds, articles):
-            self.assertIn(f"{kind} item item-{kind}", article)
+        # Attention order: safety first, then policy/consequential,
+        # unknown, clarification. Find each article by kind.
+        for kind in kinds:
+            article = next(a for a in articles
+                           if f"{kind} item item-{kind}" in a)
             if kind in ("unknown_issue", "clarification", "unknown_intent"):
                 self.assertIn("Owner-taught structured fix", article, kind)
                 self.assertIn('name="taught_issue_key"', article, kind)

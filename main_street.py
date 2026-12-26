@@ -464,6 +464,117 @@ class OwnerAction:
                 f"{self.item_kind!r} item; permitted: {sorted(allowed)}")
 
 
+# Context authority gate: every memory/knowledge read passes one typed
+# gate. Level is explicit; text never supplies authority.
+AUTHORITY_LEVELS = {"refused": 0, "evidence_only": 1,
+                    "trusted_fix": 2, "owner_confirmed": 3}
+
+
+@dataclass(frozen=True)
+class AuthorityGateDecision:
+    level: str
+    allowed_use: str
+    reason: str
+    purpose: str
+    issue_key: str | None = None
+    source_agent: str | None = None
+    record_type: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.level not in AUTHORITY_LEVELS:
+            raise ContractError(f"authority level invalid: {self.level!r}")
+        expected = {"refused": "none", "evidence_only": "evidence",
+                    "trusted_fix": "reuse_fix",
+                    "owner_confirmed": "reuse_fix"}[self.level]
+        if self.allowed_use != expected:
+            raise ContractError(
+                f"authority level {self.level!r} allows {expected!r}, "
+                f"not {self.allowed_use!r}")
+        _require_str(self.reason, "authority.reason")
+        _require_str(self.purpose, "authority.purpose")
+
+    @property
+    def rank(self) -> int:
+        return AUTHORITY_LEVELS[self.level]
+
+
+# Fulfillment ledger: closure only when all five criteria receipted.
+FULFILLMENT_CRITERIA = ("captured", "authority_checked", "action_taken",
+                        "receipt_recorded", "customer_outcome_confirmed")
+
+
+@dataclass
+class FulfillmentEntry:
+    fulfillment_id: str
+    kind: str
+    customer_id: str = ""
+    receipts: dict[str, str] = field(default_factory=dict)
+    receipt_history: list[dict[str, str]] = field(default_factory=list)
+    status: str = "open"
+
+    def __post_init__(self) -> None:
+        _require_str(self.fulfillment_id, "fulfillment.id")
+        _require_str(self.kind, "fulfillment.kind")
+        if self.status not in ("open", "closed"):
+            raise ContractError(f"fulfillment status invalid: {self.status!r}")
+        unknown = set(self.receipts) - set(FULFILLMENT_CRITERIA)
+        if unknown:
+            raise ContractError(f"fulfillment criteria unknown: {sorted(unknown)}")
+
+    @property
+    def missing(self) -> list[str]:
+        return [c for c in FULFILLMENT_CRITERIA if c not in self.receipts]
+
+    def receipt(self, criterion: str, receipt: str) -> None:
+        if criterion not in FULFILLMENT_CRITERIA:
+            raise ContractError(f"fulfillment criterion invalid: {criterion!r}")
+        _require_str(receipt, "fulfillment.receipt")
+        if self.status == "closed":
+            raise ContractError("fulfillment already closed; receipts are final")
+        # Ledger appends: a later receipt (retry success) supersedes
+        # the current value, history keeps every receipt in order.
+        self.receipt_history.append({"criterion": criterion,
+                                     "receipt": receipt})
+        self.receipts[criterion] = receipt
+
+    def close(self) -> None:
+        if self.missing:
+            raise ContractError(
+                "fulfillment cannot close; missing criteria: "
+                + ", ".join(self.missing))
+        self.status = "closed"
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"fulfillment_id": self.fulfillment_id, "kind": self.kind,
+                "customer_id": self.customer_id, "status": self.status,
+                "receipts": dict(self.receipts),
+                "receipt_history": list(self.receipt_history),
+                "missing": self.missing,
+                "closed": self.status == "closed"}
+
+
+# Attention queue / panel manifest: typed panel contracts, queue ordered
+# by attention need (safety first), then arrival sequence.
+ATTENTION_PRIORITY = {"safety": 0, "policy": 1, "price_or_booking": 2,
+                      "price": 2, "booking": 2, "unknown_issue": 3,
+                      "unknown_intent": 3, "clarification": 4}
+
+
+@dataclass(frozen=True)
+class PanelManifestEntry:
+    panel: str
+    owner: str
+    inputs: tuple[str, ...]
+    action: str
+    gate: str
+
+    def __post_init__(self) -> None:
+        for name in ("panel", "owner", "action", "gate"):
+            _require_str(getattr(self, name), f"panel.{name}")
+        if not self.inputs or not all(
+                isinstance(i, str) and i.strip() for i in self.inputs):
+            raise ContractError("panel.inputs must be non-empty strings")
+
 
 # Declared decision rules over typed fields. Extraction (regex) fills the
 # contract at the edge; these tables, not raw text, decide the route.
@@ -1998,6 +2109,11 @@ class Shop:
         # this in-app simulated state, never a real price/booking system.
         self.operations: dict[str, list[dict[str, Any]]] = {
             "price": [], "booking": [], "policy": [], "price_or_booking": []}
+        # Held pins 1-3: authority gate receipts, fulfillment ledger,
+        # attention sequence. Slices 4-8 stay pinned, not built.
+        self.authority_gate_log: list[dict[str, Any]] = []
+        self.fulfillment_ledger: dict[str, FulfillmentEntry] = {}
+        self._pending_seq = 0
 
     def _trace(self, proposed_by: str, proposal: str, evidence: list[str],
                authority: str, action: str, outcome: str) -> Trace:
@@ -2009,14 +2125,102 @@ class Shop:
     def _pending(self, kind: str, detail: str, customer_id: str = "",
                  message: str = "", proposed_by: str = "",
                  idempotency_key: str = "") -> dict[str, Any]:
+        self._pending_seq += 1
         item = {"kind": kind, "detail": detail, "customer_id": customer_id,
                 "message": message or detail, "proposed_by": proposed_by,
-                "source": self._request_source,
+                "source": self._request_source, "seq": self._pending_seq,
+                "attention_priority": ATTENTION_PRIORITY.get(kind, 5),
                 "status": "pending_owner", "id": uuid.uuid4().hex[:10]}
         if idempotency_key:
             item["idempotency_key"] = idempotency_key
         self.pending_owner.append(item)
+        self._open_fulfillment(item["id"], kind, customer_id,
+                               f"pending item {item['id']} captured")
         return item
+
+    # --- Fulfillment ledger (pin 2) ---
+    def _open_fulfillment(self, fulfillment_id: str, kind: str,
+                          customer_id: str, captured_receipt: str) -> FulfillmentEntry:
+        entry = self.fulfillment_ledger.get(fulfillment_id)
+        if entry is None:
+            entry = FulfillmentEntry(fulfillment_id, kind, customer_id)
+            self.fulfillment_ledger[fulfillment_id] = entry
+        entry.receipt("captured", captured_receipt)
+        return entry
+
+    def _receipt_fulfillment(self, fulfillment_id: str, criterion: str,
+                             receipt: str) -> dict[str, Any]:
+        entry = self.fulfillment_ledger.get(fulfillment_id)
+        if entry is None:
+            raise KeyError(f"no fulfillment entry {fulfillment_id}")
+        entry.receipt(criterion, receipt)
+        return entry.as_dict()
+
+    def fulfillment_status(self, fulfillment_id: str) -> dict[str, Any]:
+        entry = self.fulfillment_ledger.get(fulfillment_id)
+        if entry is None:
+            raise KeyError(f"no fulfillment entry {fulfillment_id}")
+        return entry.as_dict()
+
+    def close_fulfillment(self, fulfillment_id: str) -> dict[str, Any]:
+        entry = self.fulfillment_ledger.get(fulfillment_id)
+        if entry is None:
+            raise KeyError(f"no fulfillment entry {fulfillment_id}")
+        entry.close()  # ContractError, stays open, if any criterion missing
+        return entry.as_dict()
+
+    def confirm_customer_outcome(self, fulfillment_id: str, customer_id: str,
+                                 receipt: str) -> dict[str, Any]:
+        """Customer outcome receipt; closes only if all five receipted."""
+        entry = self.fulfillment_ledger.get(fulfillment_id)
+        if entry is None:
+            raise KeyError(f"no fulfillment entry {fulfillment_id}")
+        if entry.customer_id and customer_id != entry.customer_id:
+            raise PermissionError(
+                "customer outcome confirmation must come from the "
+                "fulfillment customer; refused")
+        entry.receipt("customer_outcome_confirmed", receipt)
+        if not entry.missing:
+            entry.close()
+        return entry.as_dict()
+
+    # --- Attention queue / panel manifest (pin 3) ---
+    def attention_queue(self) -> list[dict[str, Any]]:
+        pending = [i for i in self.pending_owner
+                   if i.get("status") == "pending_owner"]
+        return sorted(pending, key=lambda i: (
+            ATTENTION_PRIORITY.get(i.get("kind", ""), 5), i.get("seq", 0)))
+
+    def panel_manifest(self) -> list[dict[str, Any]]:
+        entries = (
+            PanelManifestEntry("owner_queue", "owner-agent",
+                ("pending_owner", "attention_priority", "seq"),
+                "approve/acknowledge/teach/reject per kind",
+                "typed OwnerAction contract inside Shop"),
+            PanelManifestEntry("owner_history", "owner-agent",
+                ("owner_history", "retryable", "promotion_memory_id"),
+                "retry promotion against original memory id",
+                "owner-agent caller only"),
+            PanelManifestEntry("fulfillment_ledger", "owner-agent",
+                ("fulfillment_ledger", "receipts", "missing"),
+                "confirm customer outcome; close when five receipted",
+                "five-criteria closure contract"),
+            PanelManifestEntry("authority_gate", "support-agent",
+                ("authority_gate_log", "level", "allowed_use"),
+                "reuse only trusted_fix/owner_confirmed reads",
+                "context authority gate on every memory read"),
+            PanelManifestEntry("voice_intake", "receptionist-agent",
+                ("transcript", "intent", "safety_classification"),
+                "capture and route; never invent price/booking",
+                "hazard gate first, owner queue for consequential"),
+        )
+        counts = {"owner_queue": len(self.attention_queue()),
+                  "owner_history": len(self.owner_history),
+                  "fulfillment_ledger": len(self.fulfillment_ledger),
+                  "authority_gate": len(self.authority_gate_log),
+                  "voice_intake": 0}
+        return [{**asdict(e), "inputs": list(e.inputs),
+                 "count": counts[e.panel]} for e in entries]
 
     def _issues_tuple(self) -> tuple[Issue, ...]:
         return tuple(self.issues.values())
@@ -2128,13 +2332,11 @@ class Shop:
                 meta.get("provenance") or meta.get("metadata"))
             if not isinstance(provenance, dict):
                 continue
-            if (provenance.get("record_type") == "taught_fix_confirmation"
+            gated = self._authority_gate(hit, None, "confirmation_lookup")
+            if (gated["decision"].level == "owner_confirmed"
                     and provenance.get("issue_key") == issue_key
                     and provenance.get("original_memory_id")
-                    == original_memory_id
-                    and provenance.get("promoted") is True
-                    and provenance.get("source_agent") == "owner-agent"
-                    and provenance.get("synthetic") is True):
+                    == original_memory_id):
                 memory_id = meta.get("id") or meta.get("memory_id")
                 return {"attempted": True, "status": "confirmed",
                         "memory_id": memory_id if isinstance(
@@ -2280,7 +2482,7 @@ class Shop:
             return self._safety_escalation("receptionist-agent", customer_id, message, safety)
         if intent.kind != "support":
             return self._owner_queue("receptionist-agent", customer_id, message, intent)
-        trusted = [x for x in (self._trusted_fix(h, message) for h in hits) if x]
+        trusted = self._gate_trusted(hits, message, "receptionist_handoff")
         if not trusted:
             return {"agent": "receptionist-agent", "handoff": False,
                     "reply": "No known fix in shared context yet; support will search before solving.",
@@ -2323,7 +2525,7 @@ class Shop:
                     "intent": asdict(intent),
                     "authority": "no refund policy triggered"}
         hits = self.store.search_knowledge(request + " refund owner approval policy", "support-agent")
-        evidence = [h.text for h in hits[:3]]
+        evidence = self._gate_evidence(hits[:3], "policy_evidence")
         policy = self.policies.get("refund")
         decision = evaluate_policy(policy, intent)
         item = self._pending("policy", request, customer_id, request, "support-agent")
@@ -2451,6 +2653,119 @@ class Shop:
                 except (ValueError, SyntaxError, RecursionError, MemoryError):
                     return None
         return raw if isinstance(raw, dict) else None
+
+    # --- Context authority gate (pin 1) ---
+    def _authority_gate(self, record: Record, issue: str | None = None,
+                        purpose: str = "memory_read") -> dict[str, Any]:
+        """One typed gate every memory/knowledge read passes.
+
+        Knowledge is evidence_only, never a fix. Memory reuses only at
+        trusted_fix (provenance-checked solved/prior fix) or
+        owner_confirmed (taught confirmation). Forged, writer-mismatched,
+        non-synthetic, or symptom-mismatched records are refused with a
+        receipted reason. Returns decision plus internal trusted/taught
+        payloads; the log receipt carries level/allowed_use only.
+        """
+        meta = record.metadata if isinstance(record.metadata, dict) else {}
+        provenance = self._parse_provenance(
+            meta.get("provenance") or meta.get("metadata")) or {}
+        identity_fields = {
+            "issue_key": meta.get("issue_key") or provenance.get("issue_key"),
+            "source_agent": meta.get("source_agent") or provenance.get("source_agent"),
+            "record_type": meta.get("record_type") or provenance.get("record_type")}
+        trusted = None
+        taught = None
+        if record.source in ("knowledge", "knowledge_base", "synthetic-seed-policy"):
+            decision = AuthorityGateDecision(
+                "evidence_only", "evidence",
+                "knowledge hits are supporting evidence, never authority",
+                purpose, **{k: v if isinstance(v, str) else None
+                            for k, v in identity_fields.items()})
+        elif record.source != "memory":
+            decision = AuthorityGateDecision(
+                "refused", "none",
+                f"record source {record.source!r} has no memory authority",
+                purpose)
+        elif purpose == "confirmation_lookup":
+            ok = (provenance.get("record_type") == "taught_fix_confirmation"
+                  and provenance.get("promoted") is True
+                  and isinstance(provenance.get("original_memory_id"), str)
+                  and bool(provenance["original_memory_id"].strip())
+                  and provenance.get("source_agent") == "owner-agent"
+                  and provenance.get("synthetic") is True
+                  and meta.get("agent_id") == "owner-agent")
+            decision = AuthorityGateDecision(
+                "owner_confirmed" if ok else "refused",
+                "reuse_fix" if ok else "none",
+                "owner confirmation provenance verified" if ok else
+                "confirmation provenance failed owner/promoted/writer checks",
+                purpose, identity_fields["issue_key"]
+                if isinstance(identity_fields["issue_key"], str) else None,
+                "owner-agent" if ok else None,
+                "taught_fix_confirmation")
+        elif purpose == "decision_readback":
+            ok = (meta.get("agent_id") == "owner-agent"
+                  and provenance.get("source_agent") == "owner-agent"
+                  and provenance.get("synthetic") is True)
+            decision = AuthorityGateDecision(
+                "evidence_only" if ok else "refused",
+                "evidence" if ok else "none",
+                "owner decision readback is evidence of the decision" if ok
+                else "decision readback writer/provenance not owner-bound",
+                purpose, None, "owner-agent" if ok else None, None)
+        else:
+            taught = self._taught_issue_from_record(record)
+            if issue is not None:
+                trusted = self._trusted_fix(record, issue)
+            if trusted is not None:
+                level = ("owner_confirmed" if trusted["record_type"]
+                         == "taught_fix_confirmation" else "trusted_fix")
+                decision = AuthorityGateDecision(
+                    level, "reuse_fix",
+                    "structured identity, writer-bound provenance, symptom gate passed",
+                    purpose, trusted["issue_key"], trusted["source_agent"],
+                    trusted["record_type"])
+            elif taught is not None and issue is None:
+                decision = AuthorityGateDecision(
+                    "owner_confirmed", "reuse_fix",
+                    "trusted taught confirmation supplies structured symptom vocabulary",
+                    purpose, taught.issue_key, "owner-agent",
+                    "taught_fix_confirmation")
+            else:
+                decision = AuthorityGateDecision(
+                    "refused", "none",
+                    "provenance/identity/writer/symptom gate refused this record",
+                    purpose,
+                    identity_fields["issue_key"]
+                    if isinstance(identity_fields["issue_key"], str) else None,
+                    identity_fields["source_agent"]
+                    if isinstance(identity_fields["source_agent"], str) else None,
+                    identity_fields["record_type"]
+                    if isinstance(identity_fields["record_type"], str) else None)
+        receipt = {**asdict(decision), "rank": decision.rank}
+        self.authority_gate_log.append(receipt)
+        return {"decision": decision, "receipt": receipt,
+                "trusted": trusted, "taught_issue": taught}
+
+    def _gate_trusted(self, hits: list[Record], issue: str,
+                      purpose: str) -> list[dict[str, Any]]:
+        trusted = []
+        for hit in hits:
+            gated = self._authority_gate(hit, issue, purpose)
+            if gated["trusted"] is not None:
+                trusted.append({**gated["trusted"],
+                                "authority_level": gated["decision"].level,
+                                "authority_gate": gated["receipt"]})
+        return trusted
+
+    def _gate_evidence(self, hits: list[Record], purpose: str) -> list[str]:
+        evidence = []
+        for hit in hits:
+            gated = self._authority_gate(hit, None, purpose)
+            if gated["decision"].allowed_use in ("evidence", "reuse_fix"):
+                evidence.append(hit.text)
+        return evidence
+
 
     def _trusted_fix(self, record: Record, issue: str) -> dict[str, Any] | None:
         """Reuse gate: structured memory identity, writer-bound provenance,
@@ -2614,7 +2929,8 @@ class Shop:
         hits = self._search_with_issue_key(message, agent_id)
         learned = {}
         for hit in hits:
-            taught = self._taught_issue_from_record(hit)
+            taught = self._authority_gate(
+                hit, None, "classify_symptom_vocabulary")["taught_issue"]
             if taught is not None and taught.issue_key not in self.issues:
                 learned[taught.issue_key] = taught
         if not learned:
@@ -2640,10 +2956,20 @@ class Shop:
             {"customer_id": customer_id, "synthetic": True,
              **conversation_provenance},
             reasoning=reasoning, plan=plan)
+        fid = uuid.uuid4().hex[:10]
+        self._open_fulfillment(fid, "support_reuse", customer_id,
+                               f"repeat issue captured: {best['issue_key']}")
+        self._receipt_fulfillment(fid, "authority_checked",
+            f"authority gate {best.get('authority_level', 'trusted_fix')}")
+        self._receipt_fulfillment(fid, "action_taken", "known fix delivered")
+        self._receipt_fulfillment(fid, "receipt_recorded",
+                                  f"trace {trace.trace_id}")
         return {"agent": "support-agent", "reply": reply, "reused_prior_fix": True,
                 "intake_skipped": True, "evidence": [best["canonical_text"]],
                 "provenance": provenance,
                 "authority": "support reuse of provenance-checked memory",
+                "authority_level": best.get("authority_level"),
+                "fulfillment": self.fulfillment_status(fid),
                 "trace_id": trace.trace_id}
 
     # Support: search before solving, write governed memory.
@@ -2662,7 +2988,7 @@ class Shop:
                     ("price", "booking", "price_booking", "refund")
                     else "unknown_intent")
             return self._owner_queue("support-agent", customer_id, issue, intent, kind)
-        trusted = [t for t in (self._trusted_fix(h, issue) for h in hits) if t]
+        trusted = self._gate_trusted(hits, issue, "support_reuse")
         if trusted:
             best = trusted[0]
             return self._reuse_result(
@@ -2681,7 +3007,7 @@ class Shop:
             # in memory wins over a fresh playbook solve, so no duplicate
             # memory is ever written for the same issue.
             canonical = play.canonical_issue
-            existing = [x for x in (self._trusted_fix(h, canonical) for h in hits) if x]
+            existing = self._gate_trusted(hits, canonical, "support_duplicate_check")
             if existing:
                 best = existing[0]
                 return self._reuse_result(
@@ -2733,11 +3059,20 @@ class Shop:
                             [h.text for h in hits[:3]] or ["no trusted prior fix found in shared context"],
                             "support may solve non-consequential issues; owner gate holds price/booking/policy",
                             "write SOLVED FIX memory with provenance", "solved once, reusable")
+        fid = uuid.uuid4().hex[:10]
+        self._open_fulfillment(fid, "support_solve", customer_id,
+                               f"issue captured: {play.issue_key}")
+        self._receipt_fulfillment(fid, "authority_checked",
+                                  "playbook contract, hazard gate passed")
+        self._receipt_fulfillment(fid, "action_taken", "playbook fix delivered")
+        self._receipt_fulfillment(fid, "receipt_recorded",
+                                  f"trace {trace.trace_id}, memory written")
         return {"agent": "support-agent", "reply": reply, "reused_prior_fix": False,
                 "intake_skipped": False, "evidence": [h.text for h in hits[:3]],
                 "provenance": {"source": "playbook", "issue_key": play.issue_key,
                                "source_agent": "support-agent"},
                 "authority": "support non-consequential solve; owner gate holds price/booking/policy",
+                "fulfillment": self.fulfillment_status(fid),
                 "trace_id": trace.trace_id}
 
     def load_knowledge(self) -> dict[str, Any]:
@@ -2751,7 +3086,7 @@ class Shop:
 
     def policy_lookup(self, query: str) -> dict[str, Any]:
         hits = self.store.search_knowledge(query, "support-agent")
-        evidence = [h.text for h in hits[:3]]
+        evidence = self._gate_evidence(hits[:3], "policy_lookup")
         self._trace("support-agent", f"policy lookup: {query}", evidence,
                     "support reads governed knowledge before acting",
                     "knowledgebase search",
@@ -2762,7 +3097,11 @@ class Shop:
     def export_traces(self) -> dict[str, Any]:
         payload = {"synthetic": True, "store": self.store.label,
                    "traces": [asdict(t) for t in self.traces],
-                   "pending_owner": self.pending_owner}
+                   "pending_owner": self.attention_queue(),
+                   "authority_gate_log": self.authority_gate_log,
+                   "fulfillment_ledger": [e.as_dict() for e in
+                                           self.fulfillment_ledger.values()],
+                   "panel_manifest": self.panel_manifest()}
         content = json.dumps(payload, indent=2).encode()
         put = self.store.put_artifact("decision-traces.json", content,
                                       "application/json", "owner-agent")
@@ -2816,6 +3155,16 @@ class Shop:
         item["decision_action"] = action
         item["retryable"] = retryable
         self.owner_history.append(entry)
+        # Fulfillment: decision is action + receipt, never closure.
+        # Customer outcome is still missing, so entry stays open.
+        if item["id"] in self.fulfillment_ledger:
+            self._receipt_fulfillment(item["id"], "authority_checked",
+                                      f"OwnerAction {action} for {item['kind']}")
+            self._receipt_fulfillment(item["id"], "action_taken",
+                                      f"owner {action}: {item['status']}")
+            self._receipt_fulfillment(item["id"], "receipt_recorded",
+                                      f"owner history entry {item['id']}")
+            entry["fulfillment"] = self.fulfillment_status(item["id"])
         return entry
 
     def _update_idempotent_decision(self, item: dict[str, Any],
@@ -3044,6 +3393,7 @@ class Shop:
                         "authority": "owner only; structured taught fix"}
                 self._record_owner_history(item, contract.action, result)
                 result["retryable"] = item["retryable"]
+                result["fulfillment"] = self.fulfillment_status(item_id)
                 return result
             if kind in unknown_kinds:
                 # Acknowledge/reject only. No shared-memory write and no
@@ -3076,6 +3426,7 @@ class Shop:
                         "readback_evidence": [], "authority": "owner only"}
                 self._record_owner_history(item, contract.action, result)
                 result["retryable"] = item["retryable"]
+                result["fulfillment"] = self.fulfillment_status(item_id)
                 return result
             verdict = "APPROVED" if approve else "REJECTED"
             canonical_decision = (f"OWNER {verdict} {kind.upper()} "
@@ -3111,7 +3462,10 @@ class Shop:
                     "memory_id": memory_id, "action": contract.action,
                     "kind": kind, "issue": None, "completed": False}
             readback = [r.text for r in self.store.search(item_id, "owner-agent")[:3]
-                        if verdict in r.text and item_id in r.text]
+                        if verdict in r.text and item_id in r.text
+                        and self._authority_gate(
+                            r, None, "decision_readback"
+                        )["decision"].allowed_use == "evidence"]
             outcome = ("approved, recorded, promoted, simulated execution recorded"
                        if executed else
                        "approved and recorded; execution failed, promotion unconfirmed"
@@ -3147,6 +3501,7 @@ class Shop:
                                  "price/booking system connected"}
             self._record_owner_history(item, contract.action, result)
             result["retryable"] = item["retryable"]
+            result["fulfillment"] = self.fulfillment_status(item_id)
             if item.get("idempotency_key"):
                 self._idempotent_decisions[item["idempotency_key"]] = dict(result)
             return result
@@ -3304,6 +3659,13 @@ class Shop:
                   "confirmation": confirmation,
                   "promotion": promotion, "trace_id": trace.trace_id,
                   "authority": "owner only; idempotent promotion retry"}
+        if item_id in self.fulfillment_ledger:
+            if activated or executed:
+                self._receipt_fulfillment(item_id, "action_taken",
+                                          f"promotion retry: {item['status']}")
+            self._receipt_fulfillment(item_id, "receipt_recorded",
+                                      f"owner history retry {entry['retry_attempts']}")
+            result["fulfillment"] = self.fulfillment_status(item_id)
         # Keep any stable-key replay in step with the retry outcome,
         # success or another failure alike.
         self._update_idempotent_decision(item, result)
@@ -3425,7 +3787,11 @@ def _run_demo_steps(store: ContextStore, emit: Callable[[str], None],
     return {"store": store.label,
             "steps": [{"title": t, "result": r} for t, r in steps],
             "traces": [asdict(t) for t in shop.traces],
-            "pending_owner": shop.pending_owner, "artifact": artifact,
+            "pending_owner": shop.attention_queue(), "artifact": artifact,
+            "authority_gate_log": shop.authority_gate_log,
+            "fulfillment_ledger": [e.as_dict() for e in
+                                    shop.fulfillment_ledger.values()],
+            "panel_manifest": shop.panel_manifest(),
             "repeat_reused": True}
 
 
@@ -3520,7 +3886,9 @@ def render_page(store_label: str, result: dict[str, Any] | None = None,
                 voice_message: str = "", speak_reply: bool = False,
                 pending_owner: list[dict[str, Any]] | None = None,
                 owner_result: dict[str, Any] | None = None,
-                owner_history: list[dict[str, Any]] | None = None) -> str:
+                owner_history: list[dict[str, Any]] | None = None,
+                panel_manifest: list[dict[str, Any]] | None = None,
+                fulfillment_ledger: list[dict[str, Any]] | None = None) -> str:
     esc = html.escape
     body = ["<h1>Main Street Call Support Memory</h1>",
             f"<p>ContextCon theme: Never Solve It Twice. Store: <strong>{esc(store_label)}</strong>. "
@@ -3554,8 +3922,11 @@ def render_page(store_label: str, result: dict[str, Any] | None = None,
             '<p id="voice-status" aria-live="polite"></p>'
             "<noscript><p>Voice needs JavaScript; typing and sending still work.</p></noscript>"
             "</section>"]
-    pending = [item for item in (pending_owner or [])
-               if item.get("status") == "pending_owner"]
+    pending = sorted(
+        [item for item in (pending_owner or [])
+         if item.get("status") == "pending_owner"],
+        key=lambda i: (ATTENTION_PRIORITY.get(i.get("kind", ""), 5),
+                       i.get("seq", 0)))
     body.append("<section><h2>Owner queue</h2>"
                 "<p>Pending consequential, safety, and unknown items for "
                 "this server session. Approving a price, booking, or policy item records and promotes a "
@@ -3666,6 +4037,32 @@ def render_page(store_label: str, result: dict[str, Any] | None = None,
                if entry.get("retryable") else "")
             + "</article>")
     body.append("</section>")
+    if panel_manifest:
+        body.append("<section><h2>Panel manifest</h2>"
+                    "<p>Typed panel contracts: owner, inputs, action, gate. "
+                    "Owner queue is ordered by attention need, safety first.</p>")
+        for entry in panel_manifest:
+            body.append(
+                f"<p><strong>{esc(str(entry.get('panel', '')))}</strong> "
+                f"owner {esc(str(entry.get('owner', '')))}; inputs "
+                f"{esc(', '.join(entry.get('inputs', [])))}; action "
+                f"{esc(str(entry.get('action', '')))}; gate "
+                f"{esc(str(entry.get('gate', '')))}; count "
+                f"{esc(str(entry.get('count', 0)))}.</p>")
+        body.append("</section>")
+    if fulfillment_ledger:
+        body.append("<section><h2>Fulfillment ledger</h2>"
+                    "<p>Closure only when all five criteria are receipted: "
+                    "captured, authority checked, action taken, receipt "
+                    "recorded, customer outcome confirmed. Open entries "
+                    "are not resolved.</p>")
+        for entry in fulfillment_ledger:
+            body.append(
+                f"<p>{esc(str(entry.get('kind', '')))} "
+                f"{esc(str(entry.get('fulfillment_id', '')))}: "
+                f"{esc(str(entry.get('status', '')))}; missing "
+                f"{esc(', '.join(entry.get('missing', [])) or 'none')}.</p>")
+        body.append("</section>")
     if voice_result:
         reply = str(voice_result.get("reply") or "")
         notes = []
@@ -3736,7 +4133,7 @@ def make_server(local_dev: bool, port: int) -> tuple[ThreadingHTTPServer, str, s
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             self._send(render_page(label, csrf_token=csrf_token,
-                                   pending_owner=shop.pending_owner, owner_history=shop.owner_history))
+                                   pending_owner=shop.attention_queue(), owner_history=shop.owner_history, panel_manifest=shop.panel_manifest(), fulfillment_ledger=[e.as_dict() for e in shop.fulfillment_ledger.values()]))
 
         def do_POST(self) -> None:
             if self.path not in ("/run", "/intake", "/owner-decide", "/owner-retry"):
@@ -3756,7 +4153,7 @@ def make_server(local_dev: bool, port: int) -> tuple[ThreadingHTTPServer, str, s
                             self._send(render_page(
                                 label, csrf_token=csrf_token,
                                 voice_message=message[:1000], speak_reply=speak,
-                                pending_owner=shop.pending_owner, owner_history=shop.owner_history,
+                                pending_owner=shop.attention_queue(), owner_history=shop.owner_history, panel_manifest=shop.panel_manifest(), fulfillment_ledger=[e.as_dict() for e in shop.fulfillment_ledger.values()],
                                 error="Message must be 1 to 1000 characters."),
                                 status=400)
                             return
@@ -3765,14 +4162,14 @@ def make_server(local_dev: bool, port: int) -> tuple[ThreadingHTTPServer, str, s
                             label, csrf_token=csrf_token,
                             voice_result=voice_result, voice_message=message,
                             speak_reply=speak,
-                            pending_owner=shop.pending_owner, owner_history=shop.owner_history))
+                            pending_owner=shop.attention_queue(), owner_history=shop.owner_history, panel_manifest=shop.panel_manifest(), fulfillment_ledger=[e.as_dict() for e in shop.fulfillment_ledger.values()]))
                         return
                     if self.path == "/owner-retry":
                         item_id = form.get("item_id", [""])[0].strip()
                         if not item_id:
                             self._send(render_page(
                                 label, csrf_token=csrf_token,
-                                pending_owner=shop.pending_owner, owner_history=shop.owner_history,
+                                pending_owner=shop.attention_queue(), owner_history=shop.owner_history, panel_manifest=shop.panel_manifest(), fulfillment_ledger=[e.as_dict() for e in shop.fulfillment_ledger.values()],
                                 error="Promotion retry must name an item."),
                                 status=400)
                             return
@@ -3780,7 +4177,7 @@ def make_server(local_dev: bool, port: int) -> tuple[ThreadingHTTPServer, str, s
                             item_id, caller="owner-agent")
                         self._send(render_page(
                             label, csrf_token=csrf_token,
-                            pending_owner=shop.pending_owner, owner_history=shop.owner_history,
+                            pending_owner=shop.attention_queue(), owner_history=shop.owner_history, panel_manifest=shop.panel_manifest(), fulfillment_ledger=[e.as_dict() for e in shop.fulfillment_ledger.values()],
                             owner_result=owner_result))
                         return
                     if self.path == "/owner-decide":
@@ -3789,7 +4186,7 @@ def make_server(local_dev: bool, port: int) -> tuple[ThreadingHTTPServer, str, s
                         if decision not in OWNER_ACTIONS or not item_id:
                             self._send(render_page(
                                 label, csrf_token=csrf_token,
-                                pending_owner=shop.pending_owner, owner_history=shop.owner_history,
+                                pending_owner=shop.attention_queue(), owner_history=shop.owner_history, panel_manifest=shop.panel_manifest(), fulfillment_ledger=[e.as_dict() for e in shop.fulfillment_ledger.values()],
                                 error="Owner decision must name an item and a valid owner action."),
                                 status=400)
                             return
@@ -3803,7 +4200,7 @@ def make_server(local_dev: bool, port: int) -> tuple[ThreadingHTTPServer, str, s
                             if not all(taught_values.values()):
                                 self._send(render_page(
                                     label, csrf_token=csrf_token,
-                                    pending_owner=shop.pending_owner, owner_history=shop.owner_history,
+                                    pending_owner=shop.attention_queue(), owner_history=shop.owner_history, panel_manifest=shop.panel_manifest(), fulfillment_ledger=[e.as_dict() for e in shop.fulfillment_ledger.values()],
                                     error="Owner-taught fix needs every structured field, or none."),
                                     status=400)
                                 return
@@ -3829,22 +4226,22 @@ def make_server(local_dev: bool, port: int) -> tuple[ThreadingHTTPServer, str, s
                             caller="owner-agent", taught_fix=taught_fix)
                         self._send(render_page(
                             label, csrf_token=csrf_token,
-                            pending_owner=shop.pending_owner, owner_history=shop.owner_history,
+                            pending_owner=shop.attention_queue(), owner_history=shop.owner_history, panel_manifest=shop.panel_manifest(), fulfillment_ledger=[e.as_dict() for e in shop.fulfillment_ledger.values()],
                             owner_result=owner_result))
                         return
                     result = run_demo(store, emit=lambda _line: None, shop=shop)
                 self._send(render_page(label, result=result, csrf_token=csrf_token,
-                                       pending_owner=shop.pending_owner, owner_history=shop.owner_history))
+                                       pending_owner=shop.attention_queue(), owner_history=shop.owner_history, panel_manifest=shop.panel_manifest(), fulfillment_ledger=[e.as_dict() for e in shop.fulfillment_ledger.values()]))
             except ContractError as exc:
                 # Authority-contract refusal: fail loud, item unchanged.
                 self._send(render_page(label, error=f"ContractError: {exc}",
                                        csrf_token=csrf_token,
-                                       pending_owner=shop.pending_owner, owner_history=shop.owner_history),
+                                       pending_owner=shop.attention_queue(), owner_history=shop.owner_history, panel_manifest=shop.panel_manifest(), fulfillment_ledger=[e.as_dict() for e in shop.fulfillment_ledger.values()]),
                            status=400)
             except Exception as exc:  # fail loud on the page, no silent fallback
                 self._send(render_page(label, error=f"{type(exc).__name__}: {exc}",
                                        csrf_token=csrf_token,
-                                       pending_owner=shop.pending_owner, owner_history=shop.owner_history))
+                                       pending_owner=shop.attention_queue(), owner_history=shop.owner_history, panel_manifest=shop.panel_manifest(), fulfillment_ledger=[e.as_dict() for e in shop.fulfillment_ledger.values()]))
 
         def _origin_ok(self) -> bool:
             actual_port = self.server.server_address[1]

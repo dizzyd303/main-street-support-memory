@@ -44,6 +44,20 @@ Three agents share one governed Meko context:
   a stable idempotency key: no new simulated operation, owner-history
   entry, or decision memory.
 
+Held pins 1-3, wired in Shop and the page: (1) context authority
+gate: every memory/knowledge read passes one typed gate with explicit
+level (`refused`, `evidence_only`, `trusted_fix`, `owner_confirmed`);
+knowledge is evidence only, forged or writer-mismatched memory is
+refused with a receipted reason in the gate log. (2) Fulfillment
+ledger: closure only when all five criteria are receipted (captured,
+authority checked, action taken, receipt recorded, customer outcome
+confirmed); owner decisions and fix delivery stay open, never
+"resolved", until the customer outcome receipt lands. (3) Attention
+queue/panel manifest: owner queue ordered by attention need (safety
+first, then arrival), and a typed panel manifest names each panel's
+owner, inputs, action, and gate. Later held pins stay pinned, not
+built.
+
 Safety comes first mechanically: gas smell or leak, propane, smoke,
 fire, sparks (including sparked), burning, flooding, zap, shock, electric
 or electrical terms, water near an outlet, and clogged-vent heat escalate
@@ -142,7 +156,7 @@ accumulate duplicate scripted pending owner requests; demo requests
 carry a stable demo source tag and deduplication touches only those,
 never interactive customer requests.
 
-128 unit tests pass locally with the command above. No CI workflow is
+137 unit tests pass locally with the command above. No CI workflow is
 currently enabled.
 
 ## Browser voice lane
