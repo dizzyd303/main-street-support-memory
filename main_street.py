@@ -2805,9 +2805,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--local-dev", action="store_true",
                         help="offline local store, labeled NOT MEKO. Without this flag, live Meko is required.")
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8765")))
-    parser.add_argument("command", nargs="?", default="demo", choices=["demo", "serve"])
+    parser.add_argument("--max-results", type=int, default=None,
+                        help="research only: result cap, hard-capped in exa_research")
+    parser.add_argument("command", nargs="?", default="demo",
+                        choices=["demo", "serve", "research"])
+    parser.add_argument("query", nargs="*",
+                        help="research only: explicit general support question")
     args = parser.parse_args(argv)
     try:
+        if args.command == "research":
+            from exa_research import ExaResearch, ResearchError
+            try:
+                receipt = ExaResearch().search(
+                    " ".join(args.query), max_results=args.max_results)
+            except ResearchError as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 2
+            print(json.dumps(receipt.as_dict(), indent=2))
+            return 0
         if args.command == "serve":
             return serve(args.local_dev, args.port)
         store: ContextStore = LocalDevStore(load_seed()) if args.local_dev else MekoStore()

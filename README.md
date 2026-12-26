@@ -198,3 +198,25 @@ Contract layer first, regex at the edge only:
   contract-layer tests, and adversarial round-2 tests (unknown defaults,
   symptom polarity, strict seed, Meko truth, raw-text promotion refusal,
   owner-taught structured fix).
+
+## Optional Exa research lane (advisory only)
+
+`exa_research.py` is a bounded, optional web-research lane. It is not in
+the demo path and never overrides safety, policy, or owner approval.
+Research receipts carry citations (title, URL, published date when
+returned) and cost when Exa returns it; acting on a receipt still needs
+the owner gate. No auto-send. Unknown stays unknown.
+
+- Key: `EXA_API_KEY` in the environment or a gitignored `.env` beside
+  the app. No key means graceful `disabled`, no call, no fallback claim.
+- Explicit general support questions only. Emails, phone numbers, URLs,
+  and long digit runs are stripped before sending; private-context
+  markers and out-of-scope queries are refused.
+- Caps: `EXA_MAX_RESULTS` (default 3, hard max 5),
+  `EXA_MAX_CALLS_PER_RUN` (default 1, hard max 3),
+  `EXA_TIMEOUT_SECONDS` (default 10, hard max 30). Search type `lite`.
+  Errors and malformed responses fail closed.
+
+```bash
+cd main-street-support-memory && python3 main_street.py research "front-load washer drain pump filter maintenance"
+```
