@@ -1072,6 +1072,15 @@ def _benign_spans(text: str) -> tuple[list[EvidenceSpan], list[tuple[int, int]],
     for match in re.finditer(r"\b(?:gas|propane|electric)[-\s]powered\b", lowered):
         benign.append(_span(text, match))
         masks.append((match.start(), match.end()))
+    # Electrical fixture asserted sound: mask only the fixture noun so
+    # proximity to unrelated water in another clause cannot fabricate
+    # a water/electrical hazard relation. Hazard adjectives elsewhere
+    # in the text still hit on their own evidence.
+    for match in re.finditer(
+            r"\b(outlet|socket|plug|cord|breaker)\s+(?:is\s+|looks\s+)?"
+            r"(?:fine|ok|okay|normal|undamaged|dry)\b", lowered):
+        benign.append(_span(text, match))
+        masks.append((match.start(1), match.end(1)))
     for match in re.finditer(r"\bburnt\s+out\b", lowered):
         benign.append(_span(text, match))
         masks.append((match.start(), match.start() + 5))
@@ -2175,7 +2184,7 @@ class Shop:
         entry = self.fulfillment_ledger.get(fulfillment_id)
         if entry is None:
             raise KeyError(f"no fulfillment entry {fulfillment_id}")
-        if entry.customer_id and customer_id != entry.customer_id:
+        if customer_id != entry.customer_id:
             raise PermissionError(
                 "customer outcome confirmation must come from the "
                 "fulfillment customer; refused")
