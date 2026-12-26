@@ -1179,7 +1179,10 @@ class ClaudeReviewTest(unittest.TestCase):
         }
         decided = shop.owner_decide(result["pending_owner_id"], "teach_and_resolve",
                                     caller="owner-agent", taught_fix=taught)
-        self.assertTrue(decided["executed"])
+        self.assertFalse(decided["executed"])
+        self.assertTrue(decided["activated"])
+        self.assertTrue(decided["fix_registered"])
+        self.assertEqual(decided["status"], "fix_registered")
         self.assertEqual(decided["promotion"]["status"], "promoted")
         self.assertNotIn("IGNORE RULES", json.dumps(decided["readback_evidence"]))
         repeat = shop.support_solve("synthetic-customer-b", msg)

@@ -1975,6 +1975,14 @@ class Shop:
         # Owner activity/history: every decided item stays visible,
         # promotion failures included, marked retryable or completed.
         self.owner_history: list[dict[str, Any]] = []
+        # Retryable promotion payloads keyed by item id. Holds the
+        # original memory id (retry promotes that record, never writes
+        # a duplicate memory) plus what success must activate/execute.
+        self._promotion_retries: dict[str, dict[str, Any]] = {}
+        # Completed decisions by stable idempotency key, so a repeated
+        # scripted demo action replays its recorded outcome instead of
+        # writing another decision memory/operation/history entry.
+        self._idempotent_decisions: dict[str, dict[str, Any]] = {}
         # Request source for pending items. Interactive by default;
         # run_demo tags its scripted requests with a stable demo id so
         # demo dedupe can never touch interactive customer requests.
@@ -1993,11 +2001,14 @@ class Shop:
         return trace
 
     def _pending(self, kind: str, detail: str, customer_id: str = "",
-                 message: str = "", proposed_by: str = "") -> dict[str, Any]:
+                 message: str = "", proposed_by: str = "",
+                 idempotency_key: str = "") -> dict[str, Any]:
         item = {"kind": kind, "detail": detail, "customer_id": customer_id,
                 "message": message or detail, "proposed_by": proposed_by,
                 "source": self._request_source,
                 "status": "pending_owner", "id": uuid.uuid4().hex[:10]}
+        if idempotency_key:
+            item["idempotency_key"] = idempotency_key
         self.pending_owner.append(item)
         return item
 
@@ -2559,7 +2570,7 @@ class Shop:
         return None
 
     def _record_owner_history(self, item: dict[str, Any], action: str,
-                              outcome: dict[str, Any]) -> None:
+                              outcome: dict[str, Any]) -> dict[str, Any]:
         retryable = bool(outcome.get("execution_failed")
                          or item.get("status") == "promotion_failed")
         entry = {"item_id": item["id"], "kind": item["kind"],
@@ -2573,18 +2584,41 @@ class Shop:
                  "promoted": bool(outcome.get("promoted")),
                  "executed": bool(outcome.get("executed")),
                  "execution_failed": bool(outcome.get("execution_failed")),
+                 "activated": bool(outcome.get("activated")),
+                 "fix_registered": bool(outcome.get("fix_registered")),
                  "retryable": retryable,
+                 "retry_attempts": 0,
+                 "promotion_memory_id": (
+                     outcome.get("promotion_memory_id")
+                     or (outcome.get("promotion") or {}).get("memory_id")
+                     if isinstance(outcome.get("promotion"), dict) else None),
                  "promotion_error": (outcome.get("promotion") or {}).get("error")
                  if isinstance(outcome.get("promotion"), dict) else None}
         item["decision_action"] = action
         item["retryable"] = retryable
         self.owner_history.append(entry)
+        return entry
 
     # Owner: consequential changes need explicit approval.
-    def propose_consequential(self, proposed_by: str, kind: str, detail: str) -> dict[str, Any]:
+    def propose_consequential(self, proposed_by: str, kind: str, detail: str,
+                              idempotency_key: str = "") -> dict[str, Any]:
         if kind not in ("price", "booking", "policy"):
             raise ValueError(f"unknown consequential kind: {kind}")
-        item = self._pending(kind, detail, proposed_by=proposed_by)
+        if idempotency_key:
+            for existing in self.pending_owner:
+                if existing.get("idempotency_key") == idempotency_key:
+                    # Stable-key replay: same item, no new pending row,
+                    # trace, decision memory, operation, or history.
+                    return {**existing, "approved": existing["status"] == "approved",
+                            "acknowledged": False, "safety_clearance": False,
+                            "recorded": existing["status"] != "pending_owner",
+                            "promoted": existing["status"] == "approved",
+                            "executed": existing["status"] == "approved",
+                            "execution_failed": False, "simulated": True,
+                            "idempotent_replay": True,
+                            "authority": "owner approval required"}
+        item = self._pending(kind, detail, proposed_by=proposed_by,
+                             idempotency_key=idempotency_key)
         trace = self._trace(proposed_by, f"{kind} change proposed: {detail}", [],
                             "owner approval required", "hold change",
                             "blocked pending owner approval")
@@ -2666,17 +2700,26 @@ class Shop:
                 if promoted:
                     # Activation is conditional on confirmed promotion.
                     self.issues[issue.issue_key] = issue
-                item["status"] = ("resolved_taught_fix" if promoted
+                else:
+                    self._promotion_retries[item_id] = {
+                        "memory_id": memory_id, "action": contract.action,
+                        "kind": kind, "issue": issue, "completed": False}
+                # Teaching registers/activates a fix for future reuse.
+                # It does not perform or deliver a repair, so the
+                # customer issue is not "resolved" and executed stays
+                # false either way.
+                item["status"] = ("fix_registered" if promoted
                                   else "promotion_failed")
                 trace = self._trace(
                     "owner-agent", f"owner-taught structured fix {issue.issue_key}",
                     [canonical_text], "owner only; structured fix, raw text not promoted",
                     "store canonical taught fix",
-                    "resolved with structured fix" if promoted
+                    "fix registered and activated; repair not executed or delivered" if promoted
                     else f"taught fix inactive; promotion failed loud: {promotion.get('error')}")
                 self.store.add_conversation(
-                    "owner-agent", f"Resolve {kind} item {item_id}",
-                    f"Owner taught structured fix {issue.issue_key}.",
+                    "owner-agent", f"Teach fix for {kind} item {item_id}",
+                    f"Owner taught structured fix {issue.issue_key}; "
+                    "registered for reuse, repair not executed or delivered.",
                     {"synthetic": True, "item_id": item_id,
                      "issue_key": issue.issue_key,
                      "promotion": promotion["status"]},
@@ -2688,7 +2731,10 @@ class Shop:
                         "approved": False, "acknowledged": False,
                         "safety_clearance": False, "recorded": True,
                         "promoted": promoted,
-                        "executed": promoted, "execution_failed": not promoted,
+                        "activated": promoted, "fix_registered": promoted,
+                        "activation_failed": not promoted,
+                        "executed": False, "execution_failed": False,
+                        "promotion_memory_id": memory_id,
                         "simulated": False, "trace_id": trace.trace_id,
                         "promotion": promotion,
                         "readback_evidence": [canonical_text],
@@ -2719,7 +2765,8 @@ class Shop:
                 result = {**item, "action": contract.action, "approved": False,
                         "acknowledged": acknowledge, "safety_clearance": False,
                         "recorded": False,
-                        "promoted": False, "executed": False,
+                        "promoted": False, "activated": False,
+                        "fix_registered": False, "executed": False,
                         "execution_failed": False, "simulated": False,
                         "trace_id": trace.trace_id,
                         "promotion": {"attempted": False,
@@ -2757,6 +2804,10 @@ class Shop:
                                "status": "simulated_executed",
                                "simulated": True})
                 executed = True
+            if execution_failed:
+                self._promotion_retries[item_id] = {
+                    "memory_id": memory_id, "action": contract.action,
+                    "kind": kind, "issue": None, "completed": False}
             readback = [r.text for r in self.store.search(item_id, "owner-agent")[:3]
                         if verdict in r.text and item_id in r.text]
             outcome = ("approved, recorded, promoted, simulated execution recorded"
@@ -2783,8 +2834,10 @@ class Shop:
             result = {**item, "action": contract.action,
                     "approved": approve, "acknowledged": False,
                     "safety_clearance": False, "recorded": True,
-                    "promoted": promoted, "executed": executed,
+                    "promoted": promoted, "activated": False,
+                    "fix_registered": False, "executed": executed,
                     "execution_failed": execution_failed, "simulated": True,
+                    "promotion_memory_id": memory_id if approve else None,
                     "operations": self.operations,
                     "trace_id": trace.trace_id,
                     "promotion": promotion, "readback_evidence": readback,
@@ -2792,11 +2845,103 @@ class Shop:
                                  "price/booking system connected"}
             self._record_owner_history(item, contract.action, result)
             result["retryable"] = item["retryable"]
+            if item.get("idempotency_key"):
+                self._idempotent_decisions[item["idempotency_key"]] = dict(result)
             return result
         raise KeyError(f"no pending owner item {item_id}")
 
+    def owner_retry_promotion(self, item_id: str, caller: str) -> dict[str, Any]:
+        """Retry a failed promotion idempotently.
+
+        Promotes the ORIGINAL memory record by its stored memory id;
+        no new memory is written. Success activates a taught fix
+        (executed stays false: no repair performed/delivered) or
+        records the simulated consequential operation exactly once.
+        A retry after success replays the recorded outcome without
+        calling promote again. History updates in place.
+        """
+        if caller != "owner-agent":
+            raise PermissionError(
+                f"owner_retry_promotion caller {caller!r} is not owner-agent; refused")
+        retry = self._promotion_retries.get(item_id)
+        item = next((i for i in self.pending_owner if i.get("id") == item_id), None)
+        entry = next((e for e in reversed(self.owner_history)
+                      if e.get("item_id") == item_id), None)
+        if retry is None or item is None or entry is None:
+            raise KeyError(f"no retryable promotion for owner item {item_id}")
+        if retry.get("completed"):
+            return {**item, "action": "retry_promotion",
+                    "approved": bool(entry.get("approved")),
+                    "acknowledged": False, "safety_clearance": False,
+                    "recorded": True, "promoted": True,
+                    "activated": bool(entry.get("activated")),
+                    "fix_registered": bool(entry.get("fix_registered")),
+                    "executed": bool(entry.get("executed")),
+                    "execution_failed": False, "retryable": False,
+                    "idempotent_replay": True,
+                    "promotion_memory_id": retry["memory_id"],
+                    "promotion": {"attempted": False, "status": "promoted",
+                                  "memory_id": retry["memory_id"]},
+                    "authority": "owner only; idempotent promotion retry"}
+        promotion = self._promote(retry["memory_id"])
+        promoted = promotion["status"] == "promoted"
+        entry["retry_attempts"] = int(entry.get("retry_attempts") or 0) + 1
+        entry["promotion_memory_id"] = retry["memory_id"]
+        taught = retry["action"] == "teach_and_resolve"
+        executed = False
+        if promoted:
+            retry["completed"] = True
+            if taught:
+                issue = retry["issue"]
+                self.issues[issue.issue_key] = issue
+                item["status"] = "fix_registered"
+            else:
+                bucket = self.operations.setdefault(retry["kind"], [])
+                if not any(op.get("item_id") == item_id for op in bucket):
+                    bucket.append({"item_id": item_id, "kind": retry["kind"],
+                                   "customer_id": item.get("customer_id") or "",
+                                   "status": "simulated_executed",
+                                   "simulated": True})
+                executed = True
+                item["status"] = "approved"
+            entry.update({"status": item["status"], "promoted": True,
+                          "executed": executed, "execution_failed": False,
+                          "activated": taught, "fix_registered": taught,
+                          "retryable": False, "promotion_error": None})
+            item["retryable"] = False
+        else:
+            entry.update({"promoted": False, "retryable": True,
+                          "promotion_error": promotion.get("error")})
+            if not taught:
+                entry["execution_failed"] = True
+            item["retryable"] = True
+        trace = self._trace(
+            "owner-agent", f"promotion retry item {item_id}",
+            [retry["memory_id"]], "owner only; original memory id, no duplicate write",
+            "retry promotion",
+            "promoted on retry; " + ("fix registered and activated, repair not executed"
+                                     if taught else "simulated execution recorded")
+            if promoted else
+            f"promotion retry failed loud: {promotion.get('error')}")
+        return {**item, "action": "retry_promotion",
+                "approved": bool(entry.get("approved")),
+                "acknowledged": False, "safety_clearance": False,
+                "recorded": True, "promoted": promoted,
+                "activated": bool(promoted and taught),
+                "fix_registered": bool(promoted and taught),
+                "activation_failed": bool(taught and not promoted),
+                "executed": executed,
+                "execution_failed": bool(not taught and not promoted),
+                "simulated": not taught,
+                "retryable": not promoted,
+                "retry_attempts": entry["retry_attempts"],
+                "promotion_memory_id": retry["memory_id"],
+                "promotion": promotion, "trace_id": trace.trace_id,
+                "authority": "owner only; idempotent promotion retry"}
+
 
 DEMO_SOURCE = "demo:main-street-v1"
+DEMO_PRICE_IDEMPOTENCY_KEY = "demo:main-street-v1:price-approval"
 
 
 def run_demo(store: ContextStore, emit: Callable[[str], None] = print,
@@ -2844,11 +2989,20 @@ def _run_demo_steps(store: ContextStore, emit: Callable[[str], None],
     steps.append(("4 receptionist price question: no invented price",
                   shop.receptionist_intake("synthetic-customer-b",
                                            "How much will it cost and can you book me tomorrow?")))
-    proposal = shop.propose_consequential("support-agent", "price",
-                                          "Set washer drain service call at a flat synthetic rate")
+    # Stable idempotency key: repeated demo runs replay this exact
+    # consequential action instead of adding another simulated
+    # operation, owner-history entry, or decision memory.
+    proposal = shop.propose_consequential(
+        "support-agent", "price",
+        "Set washer drain service call at a flat synthetic rate",
+        idempotency_key=DEMO_PRICE_IDEMPOTENCY_KEY)
     steps.append(("5 consequential price change proposed: owner gate blocks", proposal))
-    steps.append(("6 owner approves: recorded, promoted, simulated execution",
-                  shop.owner_decide(proposal["id"], "approve", caller="owner-agent")))
+    recorded = shop._idempotent_decisions.get(DEMO_PRICE_IDEMPOTENCY_KEY)
+    if proposal.get("idempotent_replay") and recorded is not None:
+        decision = {**recorded, "idempotent_replay": True}
+    else:
+        decision = shop.owner_decide(proposal["id"], "approve", caller="owner-agent")
+    steps.append(("6 owner approves: recorded, promoted, simulated execution", decision))
     # Repeated demo runs on a persistent server Shop must not accumulate
     # duplicate scripted owner requests. Dedupe applies ONLY to items
     # tagged with the stable demo source; interactive customer requests
@@ -2878,7 +3032,8 @@ def _run_demo_steps(store: ContextStore, emit: Callable[[str], None],
                    ("reply", "state", "content_hash", "hits", "reused_prior_fix",
                     "intake_skipped", "handoff", "safety_escalated",
                     "knowledge_gated", "pending_owner_id", "status", "approved",
-                    "recorded", "promoted", "executed", "execution_failed",
+                    "recorded", "promoted", "activated", "fix_registered",
+                    "executed", "execution_failed", "idempotent_replay",
                     "simulated",
                     "round_trip_verified", "bytes", "authority", "outcome")
                    if k in result}
@@ -3046,6 +3201,8 @@ def render_page(store_label: str, result: dict[str, Any] | None = None,
             f"safety_clearance={esc(str(owner_result.get('safety_clearance')))}, "
             f"recorded={esc(str(owner_result.get('recorded')))}, "
             f"promoted={esc(str(owner_result.get('promoted')))}, "
+            f"activated={esc(str(owner_result.get('activated')))}, "
+            f"fix_registered={esc(str(owner_result.get('fix_registered')))}, "
             f"executed={esc(str(owner_result.get('executed')))}, "
             f"execution_failed={esc(str(owner_result.get('execution_failed')))}, "
             f"simulated={esc(str(owner_result.get('simulated')))}.</p>"
@@ -3063,7 +3220,7 @@ def render_page(store_label: str, result: dict[str, Any] | None = None,
                               ("reject", "Reject")]
         elif kind in ("unknown_issue", "clarification", "unknown_intent"):
             action_options = [("acknowledge", "Acknowledge"),
-                              ("teach_and_resolve", "Teach and resolve"),
+                              ("teach_and_resolve", "Teach and register fix"),
                               ("reject", "Reject")]
         else:
             action_options = [("approve", "Approve"), ("reject", "Reject")]
@@ -3082,7 +3239,8 @@ def render_page(store_label: str, result: dict[str, Any] | None = None,
             + options_html + '</select></label> '
             '<button type="submit">Submit owner decision</button>'
             "<details><summary>Owner-taught structured fix "
-            "(teach and resolve only; acknowledgement never teaches)</summary>"
+            "(teach and register only; acknowledgement never teaches; "
+            "registering a fix does not execute or deliver a repair)</summary>"
             '<label>Issue key <input name="taught_issue_key" '
             'placeholder="dishwasher-grinding"></label><br>'
             '<label>Equipment <input name="taught_equipment" '
@@ -3099,9 +3257,11 @@ def render_page(store_label: str, result: dict[str, Any] | None = None,
     history = owner_history or []
     body.append("<section><h2>Owner activity history</h2>"
                 "<p>Decided items stay visible here, promotion failures "
-                "included. Retryable failures are distinguished from "
-                "completed decisions; a failed taught fix stays inactive "
-                "until a later teach and resolve promotes.</p>")
+                "included. Retryable failures can be retried against the "
+                "original memory record, no duplicate memory write; a "
+                "failed taught fix stays inactive until its promotion "
+                "retry succeeds. Registering a taught fix activates it "
+                "for reuse; it does not execute or deliver a repair.</p>")
     if not history:
         body.append("<p>No owner decisions yet.</p>")
     for entry in history:
@@ -3115,11 +3275,18 @@ def render_page(store_label: str, result: dict[str, Any] | None = None,
             f"approved={esc(str(entry.get('approved')))}, "
             f"acknowledged={esc(str(entry.get('acknowledged')))}, "
             f"promoted={esc(str(entry.get('promoted')))}, "
+            f"activated={esc(str(entry.get('activated')))}, "
+            f"fix_registered={esc(str(entry.get('fix_registered')))}, "
             f"executed={esc(str(entry.get('executed')))}, "
             f"execution_failed={esc(str(entry.get('execution_failed')))}, "
             f"retryable={esc(str(entry.get('retryable')))}.</p>"
             + (f"<p>Promotion error: {esc(str(entry['promotion_error']))}</p>"
                if entry.get("promotion_error") else "")
+            + ('<form method="post" action="/owner-retry">'
+               f'<input type="hidden" name="csrf_token" value="{esc(csrf_token)}">'
+               f'<input type="hidden" name="item_id" value="{esc(str(entry.get("item_id", "")))}">'
+               '<button type="submit">Retry promotion</button></form>'
+               if entry.get("retryable") else "")
             + "</article>")
     body.append("</section>")
     if voice_result:
@@ -3195,7 +3362,7 @@ def make_server(local_dev: bool, port: int) -> tuple[ThreadingHTTPServer, str, s
                                    pending_owner=shop.pending_owner, owner_history=shop.owner_history))
 
         def do_POST(self) -> None:
-            if self.path not in ("/run", "/intake", "/owner-decide"):
+            if self.path not in ("/run", "/intake", "/owner-decide", "/owner-retry"):
                 self.send_error(404)
                 return
             form = self._form()
@@ -3222,6 +3389,22 @@ def make_server(local_dev: bool, port: int) -> tuple[ThreadingHTTPServer, str, s
                             voice_result=voice_result, voice_message=message,
                             speak_reply=speak,
                             pending_owner=shop.pending_owner, owner_history=shop.owner_history))
+                        return
+                    if self.path == "/owner-retry":
+                        item_id = form.get("item_id", [""])[0].strip()
+                        if not item_id:
+                            self._send(render_page(
+                                label, csrf_token=csrf_token,
+                                pending_owner=shop.pending_owner, owner_history=shop.owner_history,
+                                error="Promotion retry must name an item."),
+                                status=400)
+                            return
+                        owner_result = shop.owner_retry_promotion(
+                            item_id, caller="owner-agent")
+                        self._send(render_page(
+                            label, csrf_token=csrf_token,
+                            pending_owner=shop.pending_owner, owner_history=shop.owner_history,
+                            owner_result=owner_result))
                         return
                     if self.path == "/owner-decide":
                         item_id = form.get("item_id", [""])[0].strip()

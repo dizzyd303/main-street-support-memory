@@ -102,7 +102,8 @@ class PersistentServerTest(ServerCase):
             "taught_symptom": "grinding",
             "taught_aliases": "grinding"})
         self.assertEqual(status, 200)
-        self.assertIn("executed=True", page)
+        self.assertIn("fix_registered=True", page)
+        self.assertIn("executed=False", page)
         status, page = self.intake("My dishwasher makes a grinding noise when it starts.")
         self.assertEqual(status, 200)
         self.assertIn("clear trapped glass", page)
@@ -217,7 +218,10 @@ class TaughtPromotionFailureTest(unittest.TestCase):
                                     caller="owner-agent", taught_fix=taught)
         self.assertFalse(decided["promoted"])
         self.assertFalse(decided["executed"])
-        self.assertTrue(decided["execution_failed"])
+        self.assertFalse(decided["execution_failed"])
+        self.assertFalse(decided["activated"])
+        self.assertFalse(decided["fix_registered"])
+        self.assertTrue(decided["activation_failed"])
         self.assertEqual(decided["status"], "promotion_failed")
         self.assertIn("error", decided["promotion"])
         self.assertNotIn("dishwasher-grinding", shop.issues)
@@ -254,6 +258,175 @@ class SearchLimitTest(unittest.TestCase):
                     if c["method"] == "tools/call"
                     and c["params"]["name"] == "context_search"]
         self.assertEqual([a["limit"] for a in searches], [10, 50])
+
+
+class FourthAuditRetryTest(unittest.TestCase):
+    """Retryable means retryable; teaching registers, never executes."""
+
+    TAUGHT = {
+        "issue_key": "dishwasher-grinding", "equipment": "dishwasher",
+        "canonical_issue": "dishwasher grinding noise at start",
+        "fix": "Power off and clear trapped glass from the sump.",
+        "safety": "Disconnect power before opening the sump.",
+        "required_symptom_groups": 1,
+        "symptom_groups": [{"role": "primary", "alternatives": [{
+            "symptom": "grinding", "polarity": "affirmed",
+            "aliases": ["grinding"]}]}]}
+
+    def flaky_shop(self, failures=1):
+        class FlakyPromoteStore(LocalDevStore):
+            def __init__(self, seed):
+                super().__init__(seed)
+                self.promote_calls = []
+                self.failures_left = failures
+                self.memory_writes = 0
+
+            def add_memory(self, text, agent_id, provenance):
+                self.memory_writes += 1
+                return super().add_memory(text, agent_id, provenance)
+
+            def promote_memory(self, memory_id, agent_id):
+                self.promote_calls.append(memory_id)
+                if self.failures_left:
+                    self.failures_left -= 1
+                    return {"promoted": False, "memory_id": memory_id}
+                return super().promote_memory(memory_id, agent_id)
+
+        store = FlakyPromoteStore(load_seed())
+        return Shop(store), store
+
+    def test_taught_retry_promotes_original_memory_and_activates(self):
+        shop, store = self.flaky_shop(failures=1)
+        msg = "My dishwasher makes a grinding noise when it starts."
+        result = shop.support_solve("synthetic-customer-a", msg)
+        decided = shop.owner_decide(result["pending_owner_id"],
+                                    "teach_and_resolve", caller="owner-agent",
+                                    taught_fix=dict(self.TAUGHT))
+        self.assertTrue(decided["retryable"])
+        self.assertNotIn("dishwasher-grinding", shop.issues)
+        writes_before = store.memory_writes
+        retried = shop.owner_retry_promotion(result["pending_owner_id"],
+                                             caller="owner-agent")
+        self.assertTrue(retried["promoted"])
+        self.assertTrue(retried["activated"])
+        self.assertTrue(retried["fix_registered"])
+        self.assertFalse(retried["executed"])
+        self.assertFalse(retried["retryable"])
+        self.assertEqual(retried["status"], "fix_registered")
+        # Original memory id promoted, no duplicate memory write.
+        self.assertEqual(store.promote_calls,
+                         [decided["promotion_memory_id"]] * 2)
+        self.assertEqual(store.memory_writes, writes_before)
+        self.assertIn("dishwasher-grinding", shop.issues)
+        entry = shop.owner_history[-1]
+        self.assertFalse(entry["retryable"])
+        self.assertTrue(entry["fix_registered"])
+        self.assertEqual(entry["promotion_memory_id"],
+                         decided["promotion_memory_id"])
+        self.assertEqual(entry["retry_attempts"], 1)
+        # Repeat customer now reuses the registered fix.
+        repeat = shop.support_solve("synthetic-customer-b", msg)
+        self.assertTrue(repeat["reused_prior_fix"], repeat)
+        # Retry after success is an idempotent replay, no new promote.
+        again = shop.owner_retry_promotion(result["pending_owner_id"],
+                                           caller="owner-agent")
+        self.assertTrue(again["idempotent_replay"])
+        self.assertEqual(len(store.promote_calls), 2)
+
+    def test_consequential_retry_executes_simulated_once(self):
+        shop, store = self.flaky_shop(failures=2)
+        proposal = shop.propose_consequential("support-agent", "price",
+                                              "flat synthetic rate")
+        decided = shop.owner_decide(proposal["id"], "approve",
+                                    caller="owner-agent")
+        self.assertTrue(decided["execution_failed"])
+        self.assertTrue(decided["retryable"])
+        self.assertEqual(shop.operations["price"], [])
+        writes_before = store.memory_writes
+        failed = shop.owner_retry_promotion(proposal["id"],
+                                            caller="owner-agent")
+        self.assertFalse(failed["promoted"])
+        self.assertTrue(failed["retryable"])
+        self.assertEqual(shop.operations["price"], [])
+        retried = shop.owner_retry_promotion(proposal["id"],
+                                             caller="owner-agent")
+        self.assertTrue(retried["promoted"])
+        self.assertTrue(retried["executed"])
+        self.assertFalse(retried["retryable"])
+        self.assertEqual(len(shop.operations["price"]), 1)
+        self.assertEqual(store.memory_writes, writes_before)
+        self.assertEqual(store.promote_calls,
+                         [decided["promotion_memory_id"]] * 3)
+        again = shop.owner_retry_promotion(proposal["id"],
+                                           caller="owner-agent")
+        self.assertTrue(again["idempotent_replay"])
+        self.assertEqual(len(shop.operations["price"]), 1)
+
+    def test_retry_refuses_wrong_caller_and_unknown_item(self):
+        shop, _store = self.flaky_shop()
+        with self.assertRaises(PermissionError):
+            shop.owner_retry_promotion("nope", caller="support-agent")
+        with self.assertRaises(KeyError):
+            shop.owner_retry_promotion("nope", caller="owner-agent")
+
+    def test_teach_success_registers_not_executes(self):
+        shop = Shop(LocalDevStore(load_seed()))
+        result = shop.support_solve(
+            "synthetic-customer-a",
+            "My dishwasher makes a grinding noise when it starts.")
+        decided = shop.owner_decide(result["pending_owner_id"],
+                                    "teach_and_resolve", caller="owner-agent",
+                                    taught_fix=dict(self.TAUGHT))
+        self.assertEqual(decided["status"], "fix_registered")
+        self.assertTrue(decided["activated"])
+        self.assertTrue(decided["fix_registered"])
+        self.assertFalse(decided["executed"])
+        self.assertFalse(decided["execution_failed"])
+
+
+class FourthAuditDemoIdempotencyTest(ServerCase):
+    def test_repeated_run_no_new_operation_history_or_decision_memory(self):
+        for _ in range(3):
+            status, _page = self.request(
+                "POST", "/run", {"csrf_token": self.token})
+            self.assertEqual(status, 200)
+        shop = self.server.shop
+        self.assertEqual(len(shop.operations["price"]), 1)
+        demo_history = [e for e in shop.owner_history
+                        if str(e.get("source", "")).startswith("demo:")]
+        self.assertEqual(len(demo_history), 1, demo_history)
+        decisions = [r for r in shop.store.records
+                     if r.text.startswith("OWNER APPROVED PRICE")]
+        self.assertEqual(len(decisions), 1, [r.text for r in decisions])
+
+
+class FourthAuditRetryRouteTest(ServerCase):
+    def test_owner_retry_route_recovers_failed_promotion(self):
+        shop = self.server.shop
+        real_promote = shop.store.promote_memory
+        state = {"fail": True}
+        def flaky(memory_id, agent_id):
+            if state["fail"]:
+                state["fail"] = False
+                return {"promoted": False, "memory_id": memory_id}
+            return real_promote(memory_id, agent_id)
+        shop.store.promote_memory = flaky
+        proposal = shop.propose_consequential("support-agent", "price",
+                                              "flat synthetic rate")
+        decided = shop.owner_decide(proposal["id"], "approve",
+                                    caller="owner-agent")
+        self.assertTrue(decided["retryable"])
+        status, page = self.request("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("Retry promotion", page)
+        status, page = self.request(
+            "POST", "/owner-retry",
+            {"csrf_token": self.token, "item_id": proposal["id"]})
+        self.assertEqual(status, 200)
+        self.assertIn("promoted=True", page)
+        self.assertIn("executed=True", page)
+        self.assertEqual(len(shop.operations["price"]), 1)
+        self.assertFalse(shop.owner_history[-1]["retryable"])
 
 
 if __name__ == "__main__":
@@ -308,14 +481,15 @@ class ThirdAuditOwnerActionTest(ServerCase):
             "My dishwasher makes a grinding noise when it starts.")
         item_id = re.search(
             r"(?:unknown_issue|unknown_intent) item ([0-9a-f]+)", page).group(1)
-        self.assertIn("Teach and resolve", page)
+        self.assertIn("Teach and register fix", page)
         status, page = self.request("POST", "/owner-decide", {
             "csrf_token": self.token, "item_id": item_id,
             "decision": "teach_and_resolve", **TAUGHT_FIELDS})
         self.assertEqual(status, 200)
         self.assertIn("approved=False", page)
         self.assertIn("acknowledged=False", page)
-        self.assertIn("executed=True", page)
+        self.assertIn("fix_registered=True", page)
+        self.assertIn("executed=False", page)
         self.assertIn("dishwasher-grinding", self.server.shop.issues)
         self.assertIn("Owner activity history", page)
         self.assertIn("completed", page)
@@ -385,7 +559,9 @@ class ThirdAuditOwnerActionTest(ServerCase):
         self.assertEqual(len(shop.owner_history), 1)
         entry = shop.owner_history[0]
         self.assertTrue(entry["retryable"])
-        self.assertTrue(entry["execution_failed"])
+        self.assertFalse(entry["execution_failed"])
+        self.assertFalse(entry["activated"])
+        self.assertTrue(entry["promotion_memory_id"])
         self.assertEqual(entry["status"], "promotion_failed")
         self.assertTrue(entry["promotion_error"])
         from main_street import render_page

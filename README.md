@@ -28,12 +28,19 @@ Three agents share one governed Meko context:
   queue section lists pending items with only the actions permitted
   for each item kind, plus an Owner activity history section where
   decided items and retryable promotion failures stay visible instead
-  of disappearing. CSRF and same-origin checked, localhost only.
+  of disappearing; a retryable failure has a Retry promotion action
+  that promotes the original memory record by its stored memory id,
+  with no duplicate memory write, and updates history in place. CSRF and same-origin checked, localhost only.
 - Approval is not execution. Owner results distinguish `approved`,
   `recorded`, `promoted`, `executed`, `execution_failed`, and
-  `simulated`. Price/booking/policy execution is simulated in-app
+  `simulated`, plus `activated`/`fix_registered` for taught fixes:
+  teaching registers and activates a fix for reuse, it does not
+  execute or deliver a repair (`executed=false`). Price/booking/policy execution is simulated in-app
   operational state only; no real price, booking, refund, or policy
   system is connected. Promotion failure means execution fails too.
+  Repeated Run demo presses replay the scripted price approval under
+  a stable idempotency key: no new simulated operation, owner-history
+  entry, or decision memory.
 
 Safety comes first mechanically: gas smell or leak, propane, smoke,
 fire, sparks (including sparked), burning, flooding, zap, shock, electric
@@ -221,8 +228,9 @@ Contract layer first, regex at the edge only:
   is stored and promoted, and a repeat message reuses it. Structured
   consequential decisions store a canonical decision summary, not the
   raw ask. A taught fix activates only after confirmed promotion; on
-  promotion failure it stays inactive with `executed=false` and
-  `execution_failed=true`. Promotion is marked promoted only on a confirmed success
+  promotion failure it stays inactive with `executed=false`,
+  `activated=false`, and `retryable=true` until a promotion retry
+  against the original memory id succeeds. Promotion is marked promoted only on a confirmed success
   result; false or malformed promotion results fail loud as
   `promotion_failed`.
 - `seed.json` is strict schema version 2, validated at startup with exact
