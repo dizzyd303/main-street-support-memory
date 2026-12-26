@@ -125,8 +125,8 @@ accumulate duplicate scripted pending owner requests; demo requests
 carry a stable demo source tag and deduplication touches only those,
 never interactive customer requests.
 
-GitHub Actions runs the unit suite on push and pull request
-(`.github/workflows/tests.yml`).
+115 unit tests pass locally with the command above. No CI workflow is
+currently enabled.
 
 ## Browser voice lane
 
